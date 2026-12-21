@@ -794,12 +794,19 @@ class NativeCoordinatorTests(unittest.TestCase):
 
         submit = reviewer.submit
 
-        def verify_stop_before_review(*args):
-            self.assertIn(OPERATOR_LABEL, pilot.labels)
-            return submit(*args)
+        def lose_review_response(*args):
+            self.assertNotIn(OPERATOR_LABEL, pilot.labels)
+            self.assertEqual(pilot.coordinator.run_state.get(11).phase, "review-publishing:3")
+            submit(*args)
+            raise coordinator.GitHubAppAPIError(None, "Lost review response")
 
-        with patch.object(reviewer, "submit", side_effect=verify_stop_before_review):
-            result = pilot.coordinator.tick(requested=11)
+        with patch.object(reviewer, "submit", side_effect=lose_review_response):
+            with patch.object(coordinator.time, "time", return_value=1000):
+                pilot.coordinator.tick(requested=11)
+            retry_at = pilot.coordinator.run_state.get(11).retry_at
+            self.restart_coordinator()
+            with patch.object(coordinator.time, "time", return_value=retry_at):
+                result = pilot.coordinator.tick(requested=11)
 
         self.assertIn("три раунда", result)
         self.assertEqual(pilot.status, IN_REVIEW)

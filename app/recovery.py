@@ -31,7 +31,7 @@ class RunCheckpoint:
 
     @property
     def merge_confirmation_expired(self) -> bool:
-        return self.phase == MERGE_PENDING and time.time() >= self.updated_at + MERGE_CONFIRMATION_TIMEOUT_SECONDS
+        return self.phase in MERGE_PHASES and time.time() >= self.updated_at + MERGE_CONFIRMATION_TIMEOUT_SECONDS
 
     @property
     def retry_due(self) -> bool:

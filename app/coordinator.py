@@ -49,6 +49,7 @@ DONE_LABEL = "status:done"
 AUTO_MERGE = "auto-merge"
 MAX_ACTIVE = 1
 MAX_REVIEW_ROUNDS = 3
+REVIEW_PUBLICATION_PREFIX = "review-publishing:"
 MAX_CI_REPAIRS = 3
 PILOT = "Пилот до PR. Формальное ревью и merge требуют настроенного GitHub App Ревьюера."
 DONE_WHEN = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?done when[ \t]*:?(?:\*\*)?[ \t]*:?[ \t]*$", re.I | re.M)
@@ -978,7 +979,9 @@ class Coordinator:
                 self.root.parent / f"wt-issue-{issue.number}",
             )
         checkpoint = self.run_state.get(issue.number)
-        if pull is not None and checkpoint is not None and checkpoint.phase not in (*MERGE_PHASES, "main-conflict"):
+        if (pull is not None and checkpoint is not None
+                and checkpoint.phase not in (*MERGE_PHASES, "main-conflict")
+                and not checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX)):
             self.run_state.checkpoint(issue.number, "review", pr_url=pull.url)
         return self.defer_failure(issue, self.in_review, error)
 
@@ -1103,6 +1106,14 @@ class Coordinator:
         submitted = next((review for review in reversed(reviews)
                           if review["commit_id"] == pull.head and review["body"].startswith(marker)), None)
         limit_reason = f"{pull.url} — три раунда с замечаниями. Нужно решение оператора."
+        checkpoint = self.run_state.get(issue.number)
+        if checkpoint is not None and checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX):
+            expected_rounds = int(checkpoint.phase.removeprefix(REVIEW_PUBLICATION_PREFIX))
+            if rounds < expected_rounds:
+                return self.defer_review_failure(issue, pull, RuntimeError("GitHub ещё не подтвердил публикацию ревью."))
+            result = self.review_blocked(issue, limit_reason)
+            self.run_state.checkpoint(issue.number, "review")
+            return result
         if submitted is None:
             # После снятия needs-human оператором исправленный head можно проверить снова.
             outcome, summary = self.review_codex(issue, pull)
@@ -1115,21 +1126,32 @@ class Coordinator:
                 rounds += 1
                 limit = f" из {MAX_REVIEW_ROUNDS}" if rounds <= MAX_REVIEW_ROUNDS else " после решения оператора"
                 summary = f"Раунд {rounds}{limit}.\n\n{summary}"
-                if rounds >= MAX_REVIEW_ROUNDS:
-                    # Остановка должна сохраниться и при потере ответа на публикацию ревью.
-                    self.block(issue.number, self.in_review, limit_reason)
-            submitted = self.reviewer.submit(
-                pull.number, pull.head, "REQUEST_CHANGES" if request_changes else "APPROVE",
-                redact(f"{marker}\n\n{summary}"),
-            )
+            at_limit = request_changes and rounds >= MAX_REVIEW_ROUNDS
+            if at_limit:
+                self.run_state.start(
+                    issue.number, self.in_review, f"feat/issue-{issue.number}",
+                    self.root.parent / f"wt-issue-{issue.number}", pr_url=pull.url,
+                )
+                self.run_state.checkpoint(issue.number, f"{REVIEW_PUBLICATION_PREFIX}{rounds}")
+            try:
+                submitted = self.reviewer.submit(
+                    pull.number, pull.head, "REQUEST_CHANGES" if request_changes else "APPROVE",
+                    redact(f"{marker}\n\n{summary}"),
+                )
+            except GitHubAppAPIError as error:
+                if at_limit and error.status_code is not None and 400 <= error.status_code < 500 and error.status_code != 408:
+                    self.run_state.checkpoint(issue.number, "review")
+                raise
             expected = "CHANGES_REQUESTED" if request_changes else "APPROVED"
             if (submitted.get("user") or {}).get("login", "").lower() != login or (
                 submitted.get("state"), submitted.get("commit_id")
             ) != (expected, pull.head):
                 raise RuntimeError("GitHub не подтвердил ревью от приложения на проверенном коммите.")
             self.comment(issue.number, f"Ревью опубликовано для коммита {pull.head[:12]}: {pull.url}")
-            if request_changes and rounds >= MAX_REVIEW_ROUNDS:
-                return f"Issue #{issue.number}: {limit_reason}"
+            if at_limit:
+                result = self.review_blocked(issue, limit_reason)
+                self.run_state.checkpoint(issue.number, "review")
+                return result
 
         current = self.review_snapshot(issue, pull)
         if current is None:
@@ -1160,7 +1182,7 @@ class Coordinator:
             issue.number, self.in_review, branch, self.root.parent / f"wt-issue-{issue.number}", pr_url=pull.url,
         )
         current = self.review_snapshot(issue, pull)
-        if current is None:
+        if current is None or self.ci_result(pull):
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
         if AUTO_MERGE not in current.labels:
             return self.review_blocked(issue, f"{pull.url} — лейбл auto-merge снят. Merge ждёт оператора.")
@@ -1186,7 +1208,6 @@ class Coordinator:
             return self.finish_merge(issue.number)
         squash_sha = merge.get("sha")
         if not isinstance(squash_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", squash_sha):
-            self.run_state.checkpoint(issue.number, MERGE_CONFIRMED)
             return f"PR #{pull.number}: GitHub подтвердил merge. SHA итогового коммита будет проверен отдельно."
         self.run_state.save_merge(issue.number, pull.head, squash_sha)
         return self.finish_merge(issue.number)
@@ -1215,11 +1236,11 @@ class Coordinator:
                     return self.block_unconfirmed_merge(number, pull_number)
                 raise
             if pull["state"] != "MERGED":
+                if checkpoint.merge_confirmation_expired and (checkpoint.phase == MERGE_CONFIRMED or pull["state"] != "CLOSED"):
+                    return self.block_unconfirmed_merge(number, pull_number)
                 if checkpoint.phase == MERGE_CONFIRMED:
                     return f"PR #{pull_number}: GitHub ещё не подтвердил merge."
                 if pull["state"] != "CLOSED":
-                    if checkpoint.merge_confirmation_expired:
-                        return self.block_unconfirmed_merge(number, pull_number)
                     return f"PR #{pull_number}: результат запроса merge пока неизвестен. Ожидается подтверждение GitHub."
                 self.run_state.clear(number)
                 return f"PR #{pull_number} закрыт без merge. Worktree и ветки сохранены."
