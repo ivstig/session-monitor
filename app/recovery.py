@@ -76,7 +76,7 @@ class RunStateStore:
             ).fetchone()
         return RunCheckpoint(*row) if row else None
 
-    def start(self, issue: int, stage: str, branch: str, worktree: Path) -> RunCheckpoint:
+    def start(self, issue: int, stage: str, branch: str, worktree: Path, *, pr_url: str = "") -> RunCheckpoint:
         now = time.time()
         with self._session() as database:
             database.execute(
@@ -85,8 +85,9 @@ class RunStateStore:
                 (issue, stage, branch, str(worktree), now),
             )
             database.execute(
-                "UPDATE coordinator_runs SET stage = ?, updated_at = ? "
-                "WHERE issue = ?", (stage, now, issue),
+                "UPDATE coordinator_runs SET stage = ?, updated_at = ?, "
+                "pr_url = COALESCE(NULLIF(?, ''), pr_url) WHERE issue = ?",
+                (stage, now, pr_url, issue),
             )
         checkpoint = self.get(issue)
         if checkpoint is None:
