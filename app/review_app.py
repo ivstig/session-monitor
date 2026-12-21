@@ -143,7 +143,7 @@ class CoordinatorApp(InstallationApp):
     def __init__(self, repo: str, app_id: str, private_key: str):
         super().__init__(
             repo, app_id, private_key,
-            {"contents": "read", "issues": "write", "pull_requests": "write"}, "Координатора",
+            {"contents": "write", "issues": "write", "pull_requests": "write"}, "Координатора",
         )
 
     def check_ready(self) -> None:

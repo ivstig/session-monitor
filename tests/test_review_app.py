@@ -69,7 +69,7 @@ def test_coordinator_app_requests_readiness_permissions():
         "/app/installations/88/access_tokens", "coordinator-jwt",
         {
             "repositories": ["demo"],
-            "permissions": {"contents": "read", "issues": "write", "pull_requests": "write"},
+            "permissions": {"contents": "write", "issues": "write", "pull_requests": "write"},
         },
     )
     assert request.call_args_list[6].args == (
@@ -98,11 +98,11 @@ def test_readiness_rejects_token_without_issue_write():
 def test_coordinator_app_merges_only_the_requested_commit():
     app = review_app.CoordinatorApp("acme/demo", "456", "coordinator-key")
     with patch.object(
-        app, "request", return_value={"merged": True, "sha": "verified-head"},
+        app, "request", return_value={"merged": True, "sha": "squash-commit"},
     ) as request:
         result = app.merge_pull_request(42, "verified-head")
 
-    assert result == {"merged": True, "sha": "verified-head"}
+    assert result == {"merged": True, "sha": "squash-commit"}
     request.assert_called_once_with(
         "/repos/acme/demo/pulls/42/merge", "PUT",
         {"sha": "verified-head", "merge_method": "squash"},

@@ -31,7 +31,7 @@ from app.issue_status import (
 from app.issue_status import IN_PROGRESS as NATIVE_IN_PROGRESS
 from app.issue_status import TODO as NATIVE_TODO
 from app.process_secrets import GH_TOKENS, child_env, is_app_credential, redact
-from app.recovery import RunCheckpoint, RunStateStore
+from app.recovery import MERGE_CONFIRMED, MERGE_PHASES, RunCheckpoint, RunStateStore
 from app.review_app import (
     APP_ID_ENV,
     COORDINATOR_APP_ID_ENV,
@@ -312,7 +312,7 @@ class Coordinator:
         ))
         app_ready = check(
             "Координатор", "Проверь App ID, приватный ключ, установку приложения в GITHUB_REPO, "
-            "права Issues и Pull requests: Read and write, Contents: Read.", self.coordinator_app.check_ready,
+            "права Issues, Pull requests и Contents: Read and write.", self.coordinator_app.check_ready,
             "чтение Issues, PR и main подтверждено",
         )
         results.append(app_ready)
@@ -911,10 +911,12 @@ class Coordinator:
         return f"Проверки PR #{pull.number} изменились. CI будет проверен повторно."
 
     def review_snapshot(self, issue: Issue, pull: PullRequest) -> Issue | None:
+        if self.find_pull_request(issue.number) != pull:
+            return None
         current = self.issue(issue.number)
         if not self.at_stage(current, self.in_review) or (current.body, current.title) != (
             issue.body, issue.title,
-        ) or self.pull_request(issue.number) != pull:
+        ):
             return None
         return current
 
@@ -974,7 +976,7 @@ class Coordinator:
                 self.root.parent / f"wt-issue-{issue.number}",
             )
         checkpoint = self.run_state.get(issue.number)
-        if pull is not None and checkpoint is not None and checkpoint.phase != "main-conflict":
+        if pull is not None and checkpoint is not None and checkpoint.phase not in (*MERGE_PHASES, "main-conflict"):
             self.run_state.checkpoint(issue.number, "review", pr_url=pull.url)
         return self.defer_failure(issue, self.in_review, error)
 
@@ -1095,14 +1097,14 @@ class Coordinator:
             if (review.get("user") or {}).get("login", "").lower() == login
             and (review.get("body") or "").startswith(prefix)
         ]
-        rounds = len({review["commit_id"] for review in reviews if review["state"] == "CHANGES_REQUESTED"})
+        rounds = sum(review["state"] == "CHANGES_REQUESTED" for review in reviews)
         submitted = next((review for review in reversed(reviews)
                           if review["commit_id"] == pull.head and review["body"].startswith(marker)), None)
         if submitted is None:
             if rounds >= MAX_REVIEW_ROUNDS:
                 return self.review_blocked(issue, f"{pull.url} — достигнут предел раундов с замечаниями.")
             outcome, summary = self.review_codex(issue, pull)
-            if self.review_snapshot(issue, pull) is None or self.ci_result(pull):
+            if self.ci_result(pull) or self.review_snapshot(issue, pull) is None:
                 return f"PR #{pull.number} или его проверки изменились. Ревью будет повторено."
             if outcome == "needs-human":
                 return self.review_blocked(issue, f"{pull.url} — требуется решение оператора.\n\n{summary}")
@@ -1143,36 +1145,107 @@ class Coordinator:
         if (latest_review is None or latest_review["state"] != "APPROVED"
                 or not (latest_review.get("body") or "").startswith(marker)):
             raise RuntimeError("Перед merge не подтверждено актуальное одобрение GitHub App.")
+        if self.coordinator_app is None:
+            raise RuntimeError("Для squash merge требуется GitHub App Координатора.")
+        branch = f"feat/issue-{issue.number}"
+        self.run_state.start(
+            issue.number, self.in_review, branch, self.root.parent / f"wt-issue-{issue.number}", pr_url=pull.url,
+        )
+        self.run_state.save_merge(issue.number, pull.head)
         current = self.review_snapshot(issue, pull)
         if current is None:
+            self.run_state.checkpoint(issue.number, "review")
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
         if AUTO_MERGE not in current.labels:
+            self.run_state.checkpoint(issue.number, "review")
             return self.review_blocked(issue, f"{pull.url} — лейбл auto-merge снят. Merge ждёт оператора.")
-        if self.coordinator_app is not None:
+        try:
             merge = self.coordinator_app.merge_pull_request(pull.number, pull.head)
-            if merge.get("merged") is not True or merge.get("sha") != pull.head:
-                raise RuntimeError("GitHub App Координатора не подтвердил squash merge проверенного коммита.")
-        else:
-            try:
-                self.gh("pr", "merge", str(pull.number), "--squash", "--delete-branch",
-                        "--match-head-commit", pull.head, capture=True)
-            except subprocess.CalledProcessError as error:
-                detail = (error.stderr or "проверь правила репозитория и права на merge").strip()[:500]
-                raise RuntimeError(f"GitHub заблокировал merge: {detail}") from error
-        state = self.gh("pr", "view", str(pull.number), "--json", "state", "--jq", ".state", capture=True)
-        if state != "MERGED":
-            raise RuntimeError("GitHub ещё не подтвердил merge. Проверь очередь слияния.")
-        if self.native:
-            for attempt in range(3):
-                if attempt:
-                    time.sleep(1)
-                closed = self.issue(issue.number)
-                if (closed.state, closed.status) == ("CLOSED", DONE):
-                    break
-            else:
-                raise RuntimeError(f"PR #{pull.number} влит, но GitHub ещё не подтвердил Done для Issue.")
-        self.comment(issue.number, f"CI прошёл. Выполнен squash merge одобренного PR: {pull.url}")
-        return f"PR #{pull.number} влит в main."
+        except GitHubAppAPIError as error:
+            if not error.retryable:
+                self.run_state.checkpoint(issue.number, "review")
+            raise
+        if merge.get("merged") is not True:
+            self.run_state.checkpoint(issue.number, "review")
+            raise RuntimeError("GitHub App Координатора не подтвердил squash merge.")
+        squash_sha = merge.get("sha")
+        if not isinstance(squash_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", squash_sha):
+            self.run_state.checkpoint(issue.number, MERGE_CONFIRMED)
+            return f"PR #{pull.number}: GitHub подтвердил merge. SHA итогового коммита будет проверен отдельно."
+        self.run_state.save_merge(issue.number, pull.head, squash_sha)
+        return self.finish_merge(issue.number)
+
+    def finish_merge(self, number: int) -> str | None:
+        checkpoint = self.run_state.get(number)
+        if checkpoint is None or checkpoint.phase not in MERGE_PHASES:
+            return None
+        branch = f"feat/issue-{number}"
+        worktree = self.root.parent / f"wt-issue-{number}"
+        pr = re.fullmatch(
+            rf"https://github\.com/{re.escape(self.repo)}/pull/([1-9][0-9]*)", checkpoint.pr_url, re.IGNORECASE,
+        )
+        if pr is None or (checkpoint.branch, Path(checkpoint.worktree)) != (branch, worktree):
+            raise RuntimeError(f"Issue #{number}: сохранённые PR, ветка или путь worktree не прошли проверку.")
+        pull_number = pr[1]
+        try:
+            pull = json.loads(self.gh(
+                "pr", "view", pull_number, "--json", "state,headRefOid,mergeCommit", capture=True,
+            ))
+            if pull["state"] != "MERGED":
+                if checkpoint.phase == MERGE_CONFIRMED:
+                    return f"PR #{pull_number}: GitHub ещё не подтвердил merge."
+                if pull["state"] == "OPEN":
+                    self.run_state.checkpoint(number, "review")
+                    return None
+                self.run_state.clear(number)
+                return f"PR #{pull_number} закрыт без merge. Worktree и ветки сохранены."
+            head = pull["headRefOid"]
+            commit = (pull["mergeCommit"] or {}).get("oid")
+            if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, commit)):
+                return f"PR #{pull_number}: GitHub ещё не подтвердил SHA head и итогового коммита."
+            expected_head, squash_sha = self.run_state.merge_commits(number) or ("", "")
+            if head != expected_head or (squash_sha and commit != squash_sha):
+                raise RuntimeError("GitHub вернул разные SHA при merge и его подтверждении.")
+            if not squash_sha:
+                self.run_state.save_merge(number, head, commit)
+            closed = self.issue(number)
+            result = f"PR #{pull_number} влит в main ({commit})."
+            if closed.state != "CLOSED" or (self.native and closed.status != DONE):
+                return f"{result} Очистка ждёт подтверждения Done для Issue #{number}."
+            reason = self.cleanup_merged_branch(branch, worktree, head)
+            if reason:
+                return f"{result} Worktree и ветки сохранены. {reason}"
+            self.run_state.clear(number)
+            return f"{result} Worktree, локальная и удалённая ветки очищены."
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            detail = getattr(error, "stderr", None) or str(error)
+            return redact(f"PR #{pull_number}: завершение отложено. {detail.strip()[:500]}")
+
+    def cleanup_merged_branch(self, branch: str, worktree: Path, head: str) -> str:
+        present = self.check_registered_worktree(branch, worktree)
+        if present and (
+            self.git("status", "--porcelain", "--untracked-files=all", cwd=worktree, capture=True)
+            or self.merge_in_progress(worktree)
+        ):
+            return "В worktree есть незакоммиченные правки или незавершённое слияние."
+        ref = f"refs/heads/{branch}"
+        local_refs = self.git("for-each-ref", "--format=%(refname) %(objectname)", ref, capture=True)
+        local = dict(line.split(" ", 1) for line in local_refs.splitlines()).get(ref)
+        if local and local != head and self.git("rev-list", local, f"^{head}", capture=True):
+            return "Локальная ветка содержит коммиты вне влитого head."
+        remote = self.git("ls-remote", "--refs", "origin", ref, capture=True)
+        if remote and remote != f"{head}\t{ref}":
+            return "Удалённая ветка изменилась после merge."
+        if present:
+            self.git("worktree", "remove", str(worktree))
+        if remote:
+            # Lease удаляет только подтверждённый head, даже если ветка обновится после ls-remote.
+            self.git("push", f"--force-with-lease={ref}:{head}", "origin", f":{ref}")
+        if local:
+            if self.check_registered_worktree(branch, worktree):
+                raise RuntimeError(f"Ветка {branch} снова открыта в worktree.")
+            self.git("update-ref", "--no-deref", "-d", ref, local)
+        return ""
 
     def report_pending_recovery(self, number: int) -> None:
         try:
@@ -1181,6 +1254,9 @@ class Coordinator:
             print(redact(f"Issue #{number}: не удалось отправить отчёт о сбое. {error}"), file=sys.stderr)
 
     def tick_requested(self, number: int) -> str:
+        finalizing = self.finish_merge(number)
+        if finalizing is not None:
+            return finalizing
         issue = self.issue(number)
         operator_label = OPERATOR_LABEL if self.native else NEEDS_HUMAN
         if operator_label in issue.labels:
@@ -1209,6 +1285,14 @@ class Coordinator:
         if requested is not None:
             return self.tick_requested(requested)
 
+        waiting_review = ""
+        for number in self.run_state.pending_merges():
+            result = self.finish_merge(number)
+            if result is not None:
+                if self.run_state.get(number) is None:
+                    return result
+                waiting_review = waiting_review or result
+
         issues: list[Issue] = []
         if self.native:
             issues = self.issues.list("open", self.issues.statuses())
@@ -1224,9 +1308,10 @@ class Coordinator:
         for issue in recovery_issues:
             self.report_pending_recovery(issue.number)
 
-        waiting_review = ""
         for number in pending:
             checkpoint = self.run_state.get(number)
+            if checkpoint is not None and checkpoint.phase in MERGE_PHASES:
+                continue
             if checkpoint is not None and checkpoint.retry_at is not None and checkpoint.retry_at > time.time():
                 retry_at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(checkpoint.retry_at))
                 waiting_review = waiting_review or f"Issue #{number}: проверка возобновится после {retry_at}."

@@ -9,6 +9,9 @@ from pathlib import Path
 
 MAX_RECOVERY_ATTEMPTS = 3
 RECOVERY_BACKOFF_SECONDS = (60, 300, 900)
+MERGE_PENDING = "merge-pending"
+MERGE_CONFIRMED = "merge-confirmed"
+MERGE_PHASES = (MERGE_PENDING, MERGE_CONFIRMED)
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,13 @@ class RunStateStore:
                 updated_at REAL NOT NULL
             )
         """)
+        database.execute("""
+            CREATE TABLE IF NOT EXISTS coordinator_merges (
+                issue INTEGER PRIMARY KEY,
+                head TEXT NOT NULL,
+                squash_sha TEXT NOT NULL DEFAULT ''
+            )
+        """)
         return database
 
     @contextmanager
@@ -93,6 +103,28 @@ class RunStateStore:
         if checkpoint is None:
             raise RuntimeError(f"Не удалось сохранить состояние Issue #{issue}.")
         return checkpoint
+
+    def pending_merges(self) -> list[int]:
+        with self._session() as database:
+            return [row[0] for row in database.execute(
+                "SELECT issue FROM coordinator_runs WHERE phase IN (?, ?) ORDER BY issue", MERGE_PHASES,
+            )]
+
+    def save_merge(self, issue: int, head: str, squash_sha: str = "") -> None:
+        with self._session() as database:
+            database.execute(
+                "INSERT OR REPLACE INTO coordinator_merges VALUES (?, ?, ?)", (issue, head, squash_sha),
+            )
+            database.execute(
+                "UPDATE coordinator_runs SET phase = ?, updated_at = ? WHERE issue = ?",
+                (MERGE_CONFIRMED if squash_sha else MERGE_PENDING, time.time(), issue),
+            )
+
+    def merge_commits(self, issue: int) -> tuple[str, str] | None:
+        with self._session() as database:
+            return database.execute(
+                "SELECT head, squash_sha FROM coordinator_merges WHERE issue = ?", (issue,),
+            ).fetchone()
 
     def checkpoint(self, issue: int, phase: str, *, pr_url: str | None = None) -> None:
         with self._session() as database:
@@ -156,3 +188,4 @@ class RunStateStore:
     def clear(self, issue: int) -> None:
         with self._session() as database:
             database.execute("DELETE FROM coordinator_runs WHERE issue = ?", (issue,))
+            database.execute("DELETE FROM coordinator_merges WHERE issue = ?", (issue,))
