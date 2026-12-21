@@ -126,6 +126,14 @@ class RunStateStore:
                 "SELECT head, squash_sha FROM coordinator_merges WHERE issue = ?", (issue,),
             ).fetchone()
 
+    def reject_merge(self, issue: int) -> None:
+        with self._session() as database:
+            database.execute("DELETE FROM coordinator_merges WHERE issue = ?", (issue,))
+            database.execute(
+                "UPDATE coordinator_runs SET phase = 'review', updated_at = ? WHERE issue = ?",
+                (time.time(), issue),
+            )
+
     def checkpoint(self, issue: int, phase: str, *, pr_url: str | None = None) -> None:
         with self._session() as database:
             if pr_url is None:

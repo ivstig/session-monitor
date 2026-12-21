@@ -1151,23 +1151,31 @@ class Coordinator:
         self.run_state.start(
             issue.number, self.in_review, branch, self.root.parent / f"wt-issue-{issue.number}", pr_url=pull.url,
         )
-        self.run_state.save_merge(issue.number, pull.head)
         current = self.review_snapshot(issue, pull)
         if current is None:
-            self.run_state.checkpoint(issue.number, "review")
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
         if AUTO_MERGE not in current.labels:
-            self.run_state.checkpoint(issue.number, "review")
             return self.review_blocked(issue, f"{pull.url} — лейбл auto-merge снят. Merge ждёт оператора.")
+        self.run_state.save_merge(issue.number, pull.head)
         try:
             merge = self.coordinator_app.merge_pull_request(pull.number, pull.head)
         except GitHubAppAPIError as error:
-            if not error.retryable:
-                self.run_state.checkpoint(issue.number, "review")
+            if error.status_code == 409:
+                self.run_state.reject_merge(issue.number)
+                return f"PR #{pull.number} изменился перед merge. Ревью будет повторено."
+            if error.status_code is None or error.status_code == 408 or error.status_code >= 500:
+                return self.finish_merge(issue.number)
+            self.run_state.reject_merge(issue.number)
             raise
-        if merge.get("merged") is not True:
-            self.run_state.checkpoint(issue.number, "review")
+        except (OSError, ValueError):
+            # Запрос мог выполниться, даже если его ответ потерян или не читается.
+            return self.finish_merge(issue.number)
+        merged = merge.get("merged") if isinstance(merge, dict) else None
+        if merged is False:
+            self.run_state.reject_merge(issue.number)
             raise RuntimeError("GitHub App Координатора не подтвердил squash merge.")
+        if merged is not True:
+            return self.finish_merge(issue.number)
         squash_sha = merge.get("sha")
         if not isinstance(squash_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", squash_sha):
             self.run_state.checkpoint(issue.number, MERGE_CONFIRMED)
@@ -1195,8 +1203,8 @@ class Coordinator:
                 if checkpoint.phase == MERGE_CONFIRMED:
                     return f"PR #{pull_number}: GitHub ещё не подтвердил merge."
                 if pull["state"] == "OPEN":
-                    self.run_state.checkpoint(number, "review")
-                    return None
+                    # OPEN может быть прочитан до завершения уже отправленного запроса.
+                    return f"PR #{pull_number}: результат запроса merge пока неизвестен. Ожидается подтверждение GitHub."
                 self.run_state.clear(number)
                 return f"PR #{pull_number} закрыт без merge. Worktree и ветки сохранены."
             head = pull["headRefOid"]

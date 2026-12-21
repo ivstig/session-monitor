@@ -116,9 +116,17 @@ class FakeCoordinatorApp:
         self.actors.append(("merge_pr", number, head))
         self.pilot.merge_calls.append(("app", number, head, "squash"))
         if self.pilot.merge_error:
-            raise RuntimeError(self.pilot.merge_error)
+            raise coordinator.GitHubAppAPIError(405, self.pilot.merge_error)
+        root = self.pilot.coordinator.root
+        squash_worktree = self.pilot.directory / "wt-squash"
+        git(root, "fetch", "origin", "main")
+        git(root, "worktree", "add", "--detach", str(squash_worktree), "origin/main")
+        git(squash_worktree, "merge", "--squash", head)
+        git(squash_worktree, "commit", "--no-gpg-sign", "-m", "Squash PR")
+        self.pilot.squash_commit = git(squash_worktree, "rev-parse", "HEAD")
+        git(squash_worktree, "push", "origin", "HEAD:refs/heads/main")
+        git(root, "worktree", "remove", str(squash_worktree))
         self.pilot.merged_head = head
-        self.pilot.squash_commit = git(self.pilot.coordinator.root, "rev-parse", "origin/main")
         self.pilot.closed = True
         if isinstance(self.pilot, NativePilot):
             self.pilot.status = DONE
@@ -746,6 +754,53 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertFalse(pilot.worktree.exists())
         self.assertEqual(git(pilot.coordinator.root, "branch", "--list", "feat/issue-11"), "")
         self.assertEqual(git(pilot.coordinator.root, "ls-remote", "origin", "refs/heads/feat/issue-11"), "")
+        root = pilot.coordinator.root
+        git(root, "fetch", "origin", "main")
+        self.assertEqual(git(root, "rev-parse", "origin/main"), pilot.squash_commit)
+        self.assertNotEqual(pilot.squash_commit, head)
+        self.assertEqual(git(root, "show", "origin/main:README.md"), "After")
+
+    def test_reviewer_that_authored_pr_cannot_publish_review(self):
+        pilot = self.pilot
+        reviewer = FakeReviewApp()
+        pilot.coordinator.reviewer = reviewer
+        pilot.review_author = reviewer.login().upper()
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+
+        result = pilot.coordinator.tick(requested=11)
+
+        self.assertIn("является автором PR", result)
+        self.assertEqual(pilot.status, IN_REVIEW)
+        self.assertIn(OPERATOR_LABEL, pilot.labels)
+        self.assertEqual(pilot.review_runs, 0)
+        self.assertFalse(reviewer.submissions)
+        self.assertFalse(pilot.merge_calls)
+
+    def test_third_request_changes_leaves_issue_in_review_with_operator_label(self):
+        pilot = self.pilot
+        reviewer = FakeReviewApp()
+        pilot.coordinator.reviewer = reviewer
+        pilot.review_outcome = "changes-requested"
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        for _ in range(2):
+            pilot.coordinator.tick(requested=11)
+            self.assertNotIn(OPERATOR_LABEL, pilot.labels)
+        head = git(pilot.coordinator.root, "rev-parse", "origin/feat/issue-11")
+
+        result = pilot.coordinator.tick(requested=11)
+
+        self.assertIn("три раунда", result)
+        self.assertEqual(pilot.status, IN_REVIEW)
+        self.assertIn(OPERATOR_LABEL, pilot.labels)
+        self.assertEqual(len(reviewer.submissions), 3)
+        self.assertEqual(reviewer.submissions[-1]["state"], "CHANGES_REQUESTED")
+        self.assertEqual(reviewer.submissions[-1]["commit_id"], head)
+        self.assertEqual(pilot.development_runs, 3)
+        self.assertTrue(pilot.worktree.exists())
+        self.assertFalse(pilot.merge_calls)
 
     def test_restart_finishes_merge_after_done_arrives(self):
         pilot = self.pilot
@@ -777,16 +832,72 @@ class NativeCoordinatorTests(unittest.TestCase):
         pilot.coordinator.tick(requested=11)
         merge = pilot.coordinator_app.merge_pull_request
 
-        def lost_response(number, head):
-            merge(number, head)
-            raise coordinator.GitHubAppAPIError(None, "Lost merge response")
-
-        with patch.object(pilot.coordinator_app, "merge_pull_request", side_effect=lost_response):
+        with patch.object(
+            pilot.coordinator_app, "merge_pull_request",
+            side_effect=coordinator.GitHubAppAPIError(None, "Lost merge response"),
+        ) as merge_request:
             pilot.coordinator.tick(requested=11)
-        self.assertTrue(pilot.worktree.exists())
-        self.restart_coordinator()
-        self.assertIn("ветки очищены", pilot.coordinator.tick(requested=11))
+            self.restart_coordinator()
+            self.assertIn("результат запроса merge пока неизвестен", pilot.coordinator.tick(requested=11))
+            self.assertIn("результат запроса merge пока неизвестен", pilot.coordinator.tick())
+            self.assertTrue(pilot.worktree.exists())
+            self.assertEqual(pilot.coordinator.run_state.pending_merges(), [11])
+            merge(*merge_request.call_args.args)
+            self.assertIn("ветки очищены", pilot.coordinator.tick(requested=11))
+            merge_request.assert_called_once()
         self.assertEqual(len(pilot.merge_calls), 1)
+
+    def test_head_changed_at_merge_requires_new_review(self):
+        pilot = self.pilot
+        reviewer = FakeReviewApp()
+        pilot.coordinator.reviewer = reviewer
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        old_head = git(pilot.worktree, "rev-parse", "HEAD")
+
+        def reject_stale_head(number, head):
+            self.assertEqual((number, head), (12, old_head))
+            git(pilot.worktree, "commit", "--allow-empty", "--no-gpg-sign", "-m", "New PR head")
+            git(pilot.worktree, "push", "origin", "feat/issue-11")
+            raise coordinator.GitHubAppAPIError(409, "Head SHA changed")
+
+        with patch.object(pilot.coordinator_app, "merge_pull_request", side_effect=reject_stale_head):
+            self.assertIn("Ревью будет повторено", pilot.coordinator.tick(requested=11))
+        self.assertEqual(pilot.status, IN_REVIEW)
+        self.assertNotIn(OPERATOR_LABEL, pilot.labels)
+        self.assertIsNone(pilot.coordinator.run_state.merge_commits(11))
+        self.assertTrue(pilot.worktree.exists())
+        self.assertFalse(pilot.merge_calls)
+
+        new_head = git(pilot.worktree, "rev-parse", "HEAD")
+        self.assertIn("ветки очищены", pilot.coordinator.tick(requested=11))
+        self.assertEqual([review["commit_id"] for review in reviewer.submissions], [old_head, new_head])
+        self.assertEqual(pilot.merge_calls, [("app", 12, new_head, "squash")])
+
+    def test_removing_auto_merge_at_final_approval_check_preserves_review(self):
+        pilot = self.pilot
+        reviewer = FakeReviewApp()
+        pilot.coordinator.reviewer = reviewer
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        read_reviews = reviewer.reviews
+
+        def remove_permission(number):
+            reviews = read_reviews(number)
+            if reviews:
+                pilot.labels.discard(coordinator.AUTO_MERGE)
+            return reviews
+
+        with patch.object(reviewer, "reviews", side_effect=remove_permission):
+            self.assertIn("лейбл auto-merge снят", pilot.coordinator.tick(requested=11))
+        self.assertEqual(pilot.status, IN_REVIEW)
+        self.assertIn(OPERATOR_LABEL, pilot.labels)
+        self.assertEqual(len(reviewer.submissions), 1)
+        self.assertEqual(reviewer.submissions[0]["state"], "APPROVED")
+        self.assertFalse(pilot.merge_calls)
+        self.assertTrue(pilot.worktree.exists())
 
     def test_cleanup_preserves_dirty_worktree_and_unpublished_commit(self):
         pilot = self.pilot
@@ -1647,6 +1758,8 @@ class CoordinatorTests(unittest.TestCase):
             pilot.coordinator.tick()
         self.assertEqual(pilot.status, coordinator.NEEDS_HUMAN)
         self.assertIn(pilot.merge_error, pilot.comments[-1])
+        self.assertIsNone(pilot.coordinator.run_state.merge_commits(11))
+        self.assertTrue(pilot.worktree.exists())
 
     def test_changed_issue_stops_publication_and_keeps_the_worktree(self):
         pilot = self.pilot
