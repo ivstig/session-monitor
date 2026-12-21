@@ -70,9 +70,9 @@ class FakeCoordinatorApp:
             branch = "feat/issue-11"
             update_worktree = self.pilot.directory / "wt-update-branch"
             git(root, "fetch", "origin", "main")
-            git(root, "worktree", "add", str(update_worktree), branch)
+            git(root, "worktree", "add", "--detach", str(update_worktree), f"origin/{branch}")
             git(update_worktree, "merge", "--no-edit", "origin/main")
-            git(update_worktree, "push", "origin", branch)
+            git(update_worktree, "push", "origin", f"HEAD:refs/heads/{branch}")
             git(root, "worktree", "remove", str(update_worktree))
             self.pilot.pr_mergeable = "MERGEABLE"
             self.pilot.pr_merge_state = "CLEAN"
@@ -424,7 +424,7 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertEqual(pilot.development_runs, 1)
         self.assertEqual(pilot.pr_created, 1)
         self.assertEqual(git(pilot.coordinator.root, "rev-parse", "origin/feat/issue-11"), committed_head)
-        self.assertFalse(pilot.worktree.exists())
+        self.assertTrue(pilot.worktree.exists())
 
     def test_recovers_commit_created_before_checkpoint_after_restart(self):
         pilot = self.pilot
@@ -500,7 +500,7 @@ class NativeCoordinatorTests(unittest.TestCase):
             result = pilot.coordinator.tick()
         self.assertIn("передан на ревью", result)
         self.assertEqual(pilot.pr_created, 1)
-        self.assertFalse(pilot.worktree.exists())
+        self.assertTrue(pilot.worktree.exists())
 
     def test_resumes_after_push_without_repeating_branch_comment_or_pr(self):
         pilot = self.pilot
@@ -522,7 +522,7 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertEqual(pilot.development_runs, 1)
         self.assertEqual(pilot.pr_created, 1)
         self.assertEqual(len([c for c in pilot.comments if "session-monitor-recovery:11:1" in c]), 1)
-        self.assertFalse(pilot.worktree.exists())
+        self.assertTrue(pilot.worktree.exists())
 
     def test_resumes_codex_after_interruption_without_losing_worktree(self):
         pilot = self.pilot
@@ -542,7 +542,7 @@ class NativeCoordinatorTests(unittest.TestCase):
 
         self.assertEqual(pilot.development_runs, 1)
         self.assertEqual(pilot.pr_created, 1)
-        self.assertFalse(pilot.worktree.exists())
+        self.assertTrue(pilot.worktree.exists())
 
     def test_resumes_uncommitted_changes_after_local_check_interruption(self):
         pilot = self.pilot
@@ -649,7 +649,7 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertEqual(checkpoint.phase, "pr-created")
         self.assertEqual(checkpoint.pr_url, PR_URL)
         self.assertEqual(pilot.status, IN_REVIEW)
-        self.assertFalse(pilot.worktree.exists())
+        self.assertTrue(pilot.worktree.exists())
 
         pilot.fail_pr_handoff_comment = False
         self.restart_coordinator()
@@ -704,7 +704,7 @@ class NativeCoordinatorTests(unittest.TestCase):
         with patch.object(coordinator.time, "time", return_value=2000):
             pilot.coordinator.tick()
         self.assertEqual(pilot.pr_created, 1)
-        self.assertFalse(pilot.worktree.exists())
+        self.assertTrue(pilot.worktree.exists())
 
     def test_board_controls_the_queue_and_merge_closes_issue(self):
         pilot = self.pilot
@@ -767,8 +767,11 @@ class NativeCoordinatorTests(unittest.TestCase):
         pilot.pr_mergeable = "CONFLICTING"
         pilot.pr_merge_state = "DIRTY"
         pilot.conflict_resolution = True
+        git_dir = git(pilot.worktree, "rev-parse", "--absolute-git-dir")
 
         result = pilot.coordinator.tick()
+
+        self.assertEqual(git(pilot.worktree, "rev-parse", "--absolute-git-dir"), git_dir)
         git(pilot.coordinator.root, "fetch", "origin", "feat/issue-11")
         updated_head = git(pilot.coordinator.root, "rev-parse", "origin/feat/issue-11")
 
@@ -781,7 +784,7 @@ class NativeCoordinatorTests(unittest.TestCase):
         git(pilot.coordinator.root, "merge-base", "--is-ancestor", main_head, updated_head)
         self.assertIn("README.md", pilot.prompt)
         self.assertIn("Done when", pilot.prompt)
-        self.assertFalse(pilot.worktree.exists())
+        self.assertTrue(pilot.worktree.exists())
 
     def test_unresolved_pr_conflict_preserves_worktree_and_lists_files(self):
         pilot = self.pilot
@@ -805,6 +808,48 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertEqual(git(pilot.coordinator.root, "rev-parse", "origin/feat/issue-11"), old_head)
         git(pilot.worktree, "merge", "--abort")
         git(pilot.coordinator.root, "worktree", "remove", str(pilot.worktree))
+
+    def test_conflict_after_interrupted_transition_reuses_pending_merge(self):
+        pilot = self.pilot
+        pilot.status = TODO
+        pilot.coordinator.tick()
+        self.advance_main("README.md", "Main\n")
+        pilot.pr_mergeable = "CONFLICTING"
+        pilot.pr_merge_state = "DIRTY"
+        pilot.conflict_resolution = True
+        manager = pilot.coordinator
+        with patch.object(manager, "transition", side_effect=StatusAPIError("HTTP 503")):
+            self.assertIn("сбой сохранён", manager.tick())
+        self.assertEqual(pilot.status, IN_REVIEW)
+        self.assertEqual(git(pilot.worktree, "diff", "--name-only", "--diff-filter=U"), "README.md")
+        checkpoint = manager.run_state.get(11)
+        self.assertEqual(checkpoint.phase, "main-conflict")
+
+        self.restart_coordinator()
+        with patch.object(coordinator.time, "time", return_value=checkpoint.retry_at):
+            self.assertIn("передан на ревью", pilot.coordinator.tick())
+        self.assertEqual(pilot.pr_created, 1)
+        self.assertEqual(git(pilot.worktree, "status", "--porcelain"), "")
+
+    def test_resumed_ci_repair_passes_failed_job_log_to_developer_again(self):
+        pilot = self.pilot
+        pilot.coordinator.reviewer = FakeReviewApp()
+        pilot.status = TODO
+        pilot.coordinator.tick()
+        pilot.check_bucket = "fail"
+        pilot.fail_codex = True
+        with patch.object(coordinator.time, "time", return_value=1000):
+            self.assertIn("сбой сохранён", pilot.coordinator.tick())
+        self.assertEqual(pilot.status, IN_PROGRESS)
+        self.assertEqual(pilot.coordinator.run_state.get(11).phase, "codex-running")
+
+        pilot.fail_codex = False
+        self.restart_coordinator()
+        with patch.object(coordinator.time, "time", return_value=1060):
+            self.assertIn("передан на ревью", pilot.coordinator.tick())
+        self.assertIn("pytest: test_order failed", pilot.prompt)
+        self.assertIn("Попытка 1 из 3", pilot.prompt)
+        self.assertEqual(pilot.pr_created, 1)
 
     def test_ready_review_is_processed_before_todo_development(self):
         pilot = self.pilot
@@ -1184,7 +1229,7 @@ class CoordinatorTests(unittest.TestCase):
             "## Что изменилось\n\nВ README добавлена команда запуска и ссылка на Issue &#35;7.\n\n"
             "## Проверки\n\n- `ruff check .` — прошёл.\n- `pytest` — прошёл.\n",
         )
-        self.assertFalse(pilot.worktree.exists())
+        self.assertTrue(pilot.worktree.exists())
         self.assertEqual(git(pilot.coordinator.root, "branch", "--show-current"), "main")
         self.assertEqual(git(pilot.coordinator.root, "show", "origin/main:README.md"), "Before")
         self.assertEqual(git(pilot.coordinator.root, "show", "origin/feat/issue-11:README.md"), "After")
@@ -1217,11 +1262,11 @@ class CoordinatorTests(unittest.TestCase):
             "commit_id": old_head, "body": "<!-- session-monitor-review:11:old -->",
         })
         update_worktree = pilot.directory / "wt-approved-head-update"
-        git(pilot.coordinator.root, "worktree", "add", str(update_worktree), "feat/issue-11")
+        git(pilot.coordinator.root, "worktree", "add", "--detach", str(update_worktree), old_head)
         (update_worktree / "followup.txt").write_text("new head\n", encoding="utf-8")
         git(update_worktree, "add", "followup.txt")
         git(update_worktree, "commit", "--no-gpg-sign", "-m", "Update approved PR head")
-        git(update_worktree, "push", "origin", "feat/issue-11")
+        git(update_worktree, "push", "origin", "HEAD:refs/heads/feat/issue-11")
         git(pilot.coordinator.root, "worktree", "remove", str(update_worktree))
         pilot.status = coordinator.REVIEW
 
@@ -1323,6 +1368,18 @@ class CoordinatorTests(unittest.TestCase):
             return 0
         with closing(sqlite3.connect(path)) as database, database:
             return database.execute("SELECT COUNT(*) FROM ci_repairs").fetchone()[0]
+
+    def test_retrying_third_failed_ci_head_does_not_create_a_fourth_attempt(self):
+        pilot = self.pilot
+        manager = pilot.coordinator
+        failure = coordinator.CIFailure(CI_URL)
+        for index in range(1, 4):
+            pull = coordinator.PullRequest(12, PR_URL, f"head-{index}", "base", "author", "MERGEABLE", "CLEAN")
+            self.assertEqual(manager.ci_repair_attempt(pull, failure, reserve=True), index)
+        self.assertEqual(manager.ci_repair_attempt(pull, failure, reserve=True), 3)
+        another_head = coordinator.PullRequest(12, PR_URL, "head-4", "base", "author", "MERGEABLE", "CLEAN")
+        with self.assertRaisesRegex(RuntimeError, "все 3 попытки"):
+            manager.ci_repair_attempt(another_head, failure, reserve=True)
 
     def test_github_failure_does_not_spend_ci_attempt(self):
         pilot = self.pilot
@@ -1446,7 +1503,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertIn("Раунд 3 из 3", bot.submissions[-1]["body"])
         self.assertIn("Раунд 2 из 3", pilot.prompt)
         self.assertEqual(pilot.checked, ["ruff", "pytest"] * 3)
-        self.assertFalse(pilot.worktree.exists())
+        self.assertTrue(pilot.worktree.exists())
         self.assertEqual(pilot.status, coordinator.NEEDS_HUMAN)
         self.assertFalse(pilot.merge_calls)
 
@@ -1456,11 +1513,8 @@ class CoordinatorTests(unittest.TestCase):
         pilot.coordinator.reviewer = bot
 
         def update_head(issue, pull):
-            coordinator_instance = pilot.coordinator
-            git(coordinator_instance.root, "worktree", "add", str(pilot.worktree), "feat/issue-11")
             git(pilot.worktree, "commit", "--allow-empty", "-m", "Other commit")
             git(pilot.worktree, "push", "origin", "feat/issue-11")
-            git(coordinator_instance.root, "worktree", "remove", str(pilot.worktree))
             return "approved", "Checked"
 
         with patch.object(coordinator, "run_command", pilot.run), patch.object(
