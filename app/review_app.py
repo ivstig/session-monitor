@@ -89,6 +89,11 @@ class InstallationApp:
             app_jwt,
             {"repositories": [self.repo.split("/", 1)[1]], "permissions": self.permissions},
         )
+        granted = token["permissions"]
+        if not isinstance(granted, dict) or any(
+            granted.get(name) != access for name, access in self.permissions.items()
+        ):
+            raise RuntimeError(f"GitHub не выдал запрошенные права приложению {self.role}.")
         self._expires = datetime.fromisoformat(token["expires_at"]).astimezone(UTC).timestamp()
         self._token = token["token"]
         return self._token
@@ -146,7 +151,10 @@ class CoordinatorApp(InstallationApp):
             issues = self.request(f"/repos/{self.repo}/issues?per_page=1")
             pulls = self.request(f"/repos/{self.repo}/pulls?per_page=1")
             main_ref = self.request(f"/repos/{self.repo}/git/ref/heads/main")
-            if not isinstance(issues, list) or not isinstance(pulls, list) or not isinstance(main_ref, dict):
+            if (
+                not isinstance(issues, list) or not isinstance(pulls, list)
+                or not isinstance(main_ref, dict) or main_ref.get("ref") != "refs/heads/main"
+            ):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             raise RuntimeError("GitHub вернул некорректный ответ для приложения Координатора.") from None
