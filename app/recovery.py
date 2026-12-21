@@ -12,6 +12,7 @@ RECOVERY_BACKOFF_SECONDS = (60, 300, 900)
 MERGE_PENDING = "merge-pending"
 MERGE_CONFIRMED = "merge-confirmed"
 MERGE_PHASES = (MERGE_PENDING, MERGE_CONFIRMED)
+MERGE_CONFIRMATION_TIMEOUT_SECONDS = sum(RECOVERY_BACKOFF_SECONDS[:MAX_RECOVERY_ATTEMPTS - 1])
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,11 @@ class RunCheckpoint:
     worktree: str
     pr_url: str
     pending_comment: str
+    updated_at: float
+
+    @property
+    def merge_confirmation_expired(self) -> bool:
+        return self.phase == MERGE_PENDING and time.time() >= self.updated_at + MERGE_CONFIRMATION_TIMEOUT_SECONDS
 
     @property
     def retry_due(self) -> bool:
@@ -81,7 +87,8 @@ class RunStateStore:
     def get(self, issue: int) -> RunCheckpoint | None:
         with self._session() as database:
             row = database.execute(
-                "SELECT issue, stage, phase, attempts, retry_at, reason, branch, worktree, pr_url, pending_comment "
+                "SELECT issue, stage, phase, attempts, retry_at, reason, branch, worktree, pr_url, "
+                "pending_comment, updated_at "
                 "FROM coordinator_runs WHERE issue = ?", (issue,),
             ).fetchone()
         return RunCheckpoint(*row) if row else None

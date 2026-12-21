@@ -20,6 +20,7 @@ from app.issue_status import (
     NativeIssue,
     StatusAPIError,
 )
+from app.recovery import MERGE_CONFIRMATION_TIMEOUT_SECONDS, MERGE_PENDING
 
 INITIAL_BODY = "**Done when:**\n- [ ] Добавлена инструкция.\n"
 UPDATED_BODY = "**Done when:**\n- [ ] Добавлена инструкция по запуску.\n"
@@ -738,6 +739,7 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertIn("передан на ревью", pilot.coordinator.tick())
         self.assertEqual(pilot.status_writes, [IN_PROGRESS])
         self.assertEqual(self.pipeline().groups[IN_REVIEW][0].number, 11)
+        self.assertTrue(pilot.worktree.exists())
         head = git(pilot.coordinator.root, "rev-parse", "origin/feat/issue-11")
         self.assertIn("влит", pilot.coordinator.tick())
         pilot.coordinator.tick()
@@ -845,6 +847,58 @@ class NativeCoordinatorTests(unittest.TestCase):
             merge(*merge_request.call_args.args)
             self.assertIn("ветки очищены", pilot.coordinator.tick(requested=11))
             merge_request.assert_called_once()
+        self.assertEqual(len(pilot.merge_calls), 1)
+
+    def test_merge_request_that_never_reaches_github_requires_operator(self):
+        pilot = self.pilot
+        pilot.coordinator.reviewer = FakeReviewApp()
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+
+        with patch.object(
+            pilot.coordinator_app, "merge_pull_request",
+            side_effect=coordinator.GitHubAppAPIError(None, "Connection failed before sending"),
+        ) as merge_request:
+            with patch.object(coordinator.time, "time", return_value=1000):
+                self.assertIn("результат запроса merge пока неизвестен", pilot.coordinator.tick(requested=11))
+            self.restart_coordinator()
+            deadline = 1000 + MERGE_CONFIRMATION_TIMEOUT_SECONDS
+            with patch.object(coordinator.time, "time", return_value=deadline - 1):
+                self.assertIn("результат запроса merge пока неизвестен", pilot.coordinator.tick())
+                self.assertNotIn(OPERATOR_LABEL, pilot.labels)
+            with patch.object(coordinator.time, "time", return_value=deadline):
+                self.assertIn("Нужно решение оператора", pilot.coordinator.tick())
+                self.assertIn("Нужно решение оператора", pilot.coordinator.tick(requested=11))
+                self.assertEqual(pilot.status, IN_REVIEW)
+                self.assertIn(OPERATOR_LABEL, pilot.labels)
+                self.assertEqual(pilot.coordinator.run_state.get(11).phase, MERGE_PENDING)
+                self.assertTrue(pilot.worktree.exists())
+                self.assertEqual(sum("истёк срок подтверждения merge" in c for c in pilot.comments), 1)
+            merge_request.assert_called_once()
+        self.assertFalse(pilot.merge_calls)
+        self.assertFalse(pilot.closed)
+
+    def test_labels_mode_cleanup_waits_for_closed_issue_with_done_label(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        pilot = Pilot(Path(directory.name).resolve(), mode="labels")
+        pilot.coordinator.reviewer = FakeReviewApp()
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        with patch.object(coordinator, "run_command", pilot.run):
+            self.assertIn("передан на ревью", pilot.coordinator.tick(requested=11))
+            self.assertTrue(pilot.worktree.exists())
+            self.assertIn("ждёт подтверждения Done", pilot.coordinator.tick(requested=11))
+            self.assertTrue(pilot.closed)
+            self.assertTrue(pilot.worktree.exists())
+
+            pilot.labels.add("status:done")
+            pilot.closed = False
+            self.assertIn("ждёт подтверждения Done", pilot.coordinator.tick())
+            self.assertTrue(pilot.worktree.exists())
+            pilot.closed = True
+            self.assertIn("ветки очищены", pilot.coordinator.tick())
+            self.assertFalse(pilot.worktree.exists())
         self.assertEqual(len(pilot.merge_calls), 1)
 
     def test_head_changed_at_merge_requires_new_review(self):

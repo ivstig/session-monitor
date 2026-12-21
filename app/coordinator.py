@@ -44,6 +44,7 @@ from app.review_app import (
 
 ROOT = Path(__file__).resolve().parents[1]
 TODO, IN_PROGRESS, REVIEW, NEEDS_HUMAN = PIPELINE_LABELS
+DONE_LABEL = "status:done"
 AUTO_MERGE = "auto-merge"
 MAX_ACTIVE = 1
 MAX_REVIEW_ROUNDS = 3
@@ -1196,29 +1197,43 @@ class Coordinator:
             raise RuntimeError(f"Issue #{number}: сохранённые PR, ветка или путь worktree не прошли проверку.")
         pull_number = pr[1]
         try:
-            pull = json.loads(self.gh(
-                "pr", "view", pull_number, "--json", "state,headRefOid,mergeCommit", capture=True,
-            ))
+            try:
+                pull = json.loads(self.gh(
+                    "pr", "view", pull_number, "--json", "state,headRefOid,mergeCommit", capture=True,
+                ))
+                if not isinstance(pull, dict) or pull.get("state") not in ("OPEN", "CLOSED", "MERGED"):
+                    raise ValueError("GitHub вернул некорректное состояние PR.")
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                if checkpoint.merge_confirmation_expired:
+                    return self.block_unconfirmed_merge(number, pull_number)
+                raise
             if pull["state"] != "MERGED":
                 if checkpoint.phase == MERGE_CONFIRMED:
                     return f"PR #{pull_number}: GitHub ещё не подтвердил merge."
-                if pull["state"] == "OPEN":
-                    # OPEN может быть прочитан до завершения уже отправленного запроса.
+                if pull["state"] != "CLOSED":
+                    if checkpoint.merge_confirmation_expired:
+                        return self.block_unconfirmed_merge(number, pull_number)
                     return f"PR #{pull_number}: результат запроса merge пока неизвестен. Ожидается подтверждение GitHub."
                 self.run_state.clear(number)
                 return f"PR #{pull_number} закрыт без merge. Worktree и ветки сохранены."
-            head = pull["headRefOid"]
-            commit = (pull["mergeCommit"] or {}).get("oid")
+            head = pull.get("headRefOid")
+            merge_commit = pull.get("mergeCommit")
+            commit = merge_commit.get("oid") if isinstance(merge_commit, dict) else None
             if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, commit)):
+                if checkpoint.merge_confirmation_expired:
+                    return self.block_unconfirmed_merge(number, pull_number)
                 return f"PR #{pull_number}: GitHub ещё не подтвердил SHA head и итогового коммита."
             expected_head, squash_sha = self.run_state.merge_commits(number) or ("", "")
             if head != expected_head or (squash_sha and commit != squash_sha):
+                if checkpoint.merge_confirmation_expired:
+                    return self.block_unconfirmed_merge(number, pull_number)
                 raise RuntimeError("GitHub вернул разные SHA при merge и его подтверждении.")
             if not squash_sha:
                 self.run_state.save_merge(number, head, commit)
             closed = self.issue(number)
             result = f"PR #{pull_number} влит в main ({commit})."
-            if closed.state != "CLOSED" or (self.native and closed.status != DONE):
+            done = closed.status == DONE if self.native else DONE_LABEL in closed.labels
+            if closed.state != "CLOSED" or not done:
                 return f"{result} Очистка ждёт подтверждения Done для Issue #{number}."
             reason = self.cleanup_merged_branch(branch, worktree, head)
             if reason:
@@ -1228,6 +1243,17 @@ class Coordinator:
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
             detail = getattr(error, "stderr", None) or str(error)
             return redact(f"PR #{pull_number}: завершение отложено. {detail.strip()[:500]}")
+
+    def block_unconfirmed_merge(self, number: int, pull_number: str) -> str:
+        reason = (
+            f"PR #{pull_number}: истёк срок подтверждения merge. Нужно решение оператора. "
+            "Проверь состояние PR в GitHub и, если он ещё открыт, заверши его вручную или закрой без merge. "
+            "Coordinator сохранит worktree и ветки до подтверждения merge и Done."
+        )
+        current = self.issue(number)
+        if self.at_stage(current, self.in_review):
+            self.block(number, self.in_review, reason)
+        return reason
 
     def cleanup_merged_branch(self, branch: str, worktree: Path, head: str) -> str:
         present = self.check_registered_worktree(branch, worktree)
