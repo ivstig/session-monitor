@@ -1102,6 +1102,7 @@ class Coordinator:
         rounds = sum(review["state"] == "CHANGES_REQUESTED" for review in reviews)
         submitted = next((review for review in reversed(reviews)
                           if review["commit_id"] == pull.head and review["body"].startswith(marker)), None)
+        limit_reason = f"{pull.url} — три раунда с замечаниями. Нужно решение оператора."
         if submitted is None:
             # После снятия needs-human оператором исправленный head можно проверить снова.
             outcome, summary = self.review_codex(issue, pull)
@@ -1114,6 +1115,9 @@ class Coordinator:
                 rounds += 1
                 limit = f" из {MAX_REVIEW_ROUNDS}" if rounds <= MAX_REVIEW_ROUNDS else " после решения оператора"
                 summary = f"Раунд {rounds}{limit}.\n\n{summary}"
+                if rounds >= MAX_REVIEW_ROUNDS:
+                    # Остановка должна сохраниться и при потере ответа на публикацию ревью.
+                    self.block(issue.number, self.in_review, limit_reason)
             submitted = self.reviewer.submit(
                 pull.number, pull.head, "REQUEST_CHANGES" if request_changes else "APPROVE",
                 redact(f"{marker}\n\n{summary}"),
@@ -1124,13 +1128,15 @@ class Coordinator:
             ) != (expected, pull.head):
                 raise RuntimeError("GitHub не подтвердил ревью от приложения на проверенном коммите.")
             self.comment(issue.number, f"Ревью опубликовано для коммита {pull.head[:12]}: {pull.url}")
+            if request_changes and rounds >= MAX_REVIEW_ROUNDS:
+                return f"Issue #{issue.number}: {limit_reason}"
 
         current = self.review_snapshot(issue, pull)
         if current is None:
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
         if submitted["state"] == "CHANGES_REQUESTED":
             if rounds >= MAX_REVIEW_ROUNDS:
-                return self.review_blocked(issue, f"{pull.url} — три раунда с замечаниями. Нужно решение оператора.")
+                return self.review_blocked(issue, limit_reason)
             if active >= MAX_ACTIVE:
                 raise DevelopmentSlotUnavailable(f"PR #{pull.number} ждёт свободного места для доработки.")
             self.run_state.clear(issue.number)
@@ -1272,9 +1278,6 @@ class Coordinator:
         if remote and remote != f"{head}\t{ref}":
             return "Удалённая ветка изменилась после merge."
         if remote:
-            existing_hook = self.git("rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", capture=True)
-            if Path(existing_hook).exists():
-                return "Настроен pre-push hook. Удалённая ветка сохранена для ручной очистки."
             self.delete_remote_branch(ref, head)
         if present:
             self.git("worktree", "remove", str(worktree))
@@ -1286,6 +1289,14 @@ class Coordinator:
 
     def delete_remote_branch(self, ref: str, head: str) -> None:
         # Hook проверяет SHA в том же push. Git сверяет его на сервере перед удалением.
+        standard_hook = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", capture=True))
+        run_standard_hook = "    exit 0\n"
+        if standard_hook.is_file() and os.access(standard_hook, os.X_OK):
+            run_standard_hook = (
+                "    printf '%s %s %s %s\\n' \"$action\" \"$local_oid\" \"$remote_ref\" \"$remote_oid\" | "
+                f'{shlex.quote(standard_hook.as_posix())} "$@"\n'
+                "    exit $?\n"
+            )
         with TemporaryDirectory(dir=self.state_dir, prefix="cleanup-") as directory:
             hook = Path(directory) / "pre-push"
             hook.write_text(
@@ -1294,7 +1305,7 @@ class Coordinator:
                 '   [ "$action" = "(delete)" ] &&\n'
                 f'   [ "$remote_ref" = {shlex.quote(ref)} ] &&\n'
                 f'   [ "$remote_oid" = {shlex.quote(head)} ] && ! read -r extra; then\n'
-                '    exit 0\nfi\n'
+                f'{run_standard_hook}fi\n'
                 'printf "%s\\n" "Удалённая ветка изменилась после merge." >&2\n'
                 'exit 1\n',
                 encoding="utf-8", newline="\n",

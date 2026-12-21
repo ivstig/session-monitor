@@ -792,7 +792,14 @@ class NativeCoordinatorTests(unittest.TestCase):
             self.assertNotIn(OPERATOR_LABEL, pilot.labels)
         head = git(pilot.coordinator.root, "rev-parse", "origin/feat/issue-11")
 
-        result = pilot.coordinator.tick(requested=11)
+        submit = reviewer.submit
+
+        def verify_stop_before_review(*args):
+            self.assertIn(OPERATOR_LABEL, pilot.labels)
+            return submit(*args)
+
+        with patch.object(reviewer, "submit", side_effect=verify_stop_before_review):
+            result = pilot.coordinator.tick(requested=11)
 
         self.assertIn("три раунда", result)
         self.assertEqual(pilot.status, IN_REVIEW)
@@ -1029,6 +1036,33 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertEqual(git(root, "ls-remote", "origin", ref), f"{pilot.squash_commit}\t{ref}")
         self.assertTrue(pilot.worktree.exists())
         self.assertTrue(git(root, "branch", "--list", "feat/issue-11"))
+
+    def test_cleanup_runs_configured_pre_push_hook(self):
+        pilot = self.pilot
+        pilot.coordinator.reviewer = FakeReviewApp()
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        root = pilot.coordinator.root
+        hooks = pilot.directory / "custom hooks"
+        hooks.mkdir()
+        hook = hooks / "pre-push"
+        hook.write_text('#!/bin/sh\nprintf "%s\\n" "$1" "$2" > hook-result\ncat >> hook-result\n',
+                        encoding="utf-8", newline="\n")
+        hook.chmod(0o700)
+        cleanup = pilot.coordinator.cleanup_merged_branch
+
+        def configure_hook(*args):
+            git(root, "config", "core.hooksPath", hooks.as_posix())
+            return cleanup(*args)
+
+        with patch.object(pilot.coordinator, "cleanup_merged_branch", side_effect=configure_hook):
+            self.assertIn("ветки очищены", pilot.coordinator.tick(requested=11))
+
+        remote_name, remote_url, deletion = (root / "hook-result").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(remote_name, "origin")
+        self.assertEqual(remote_url, git(root, "remote", "get-url", "origin"))
+        self.assertEqual(deletion.split(), ["(delete)", "0" * 40, "refs/heads/feat/issue-11", pilot.merged_head])
 
     def test_closed_issue_without_merge_preserves_worktree_and_branches(self):
         pilot = self.pilot
