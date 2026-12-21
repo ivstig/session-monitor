@@ -825,6 +825,102 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertEqual(reviewer.submissions[0]["state"], "APPROVED")
         self.assertEqual(pilot.pr_created, 1)
 
+    def test_explicit_readiness_does_not_read_the_queue(self):
+        manager = self.pilot.coordinator
+        with (
+            patch.object(coordinator, "run_command", side_effect=["User", "true"]),
+            patch.object(manager.issues, "statuses", wraps=manager.issues.statuses) as statuses,
+            patch.object(manager.issues, "list", side_effect=AssertionError("queue queried")),
+        ):
+            manager.check_github(requested=11)
+        statuses.assert_called_once_with()
+
+    def test_explicit_run_checks_only_requested_issue(self):
+        pilot = self.pilot
+        manager = pilot.coordinator
+        pilot.status = TODO
+        pilot.labels.add(coordinator.NEEDS_HUMAN)
+        with (
+            patch.object(manager.issues, "list", side_effect=AssertionError("queue queried")),
+            patch.object(manager.issues, "get", wraps=manager.issues.get) as read,
+            patch.object(manager, "process", return_value="selected") as process,
+            patch.object(manager, "report_pending_recovery") as report,
+        ):
+            self.assertEqual(manager.tick(requested=11), "selected")
+        read.assert_called_once_with(11)
+        report.assert_called_once_with(11)
+        self.assertEqual(process.call_args.args[0].number, 11)
+
+    def test_explicit_run_reports_all_admission_blockers_without_developing(self):
+        pilot = self.pilot
+        manager = pilot.coordinator
+        blocker = {
+            **pilot.issue_data(), "number": 12,
+            "status": {"name": IN_PROGRESS, "id": pilot.status_ids[IN_PROGRESS]},
+        }
+        cases = (
+            (BACKLOG, set(), INITIAL_BODY, [], "недоступна"),
+            (TODO, {OPERATOR_LABEL}, INITIAL_BODY, [], OPERATOR_LABEL),
+            (TODO, set(), "", [], "Done when"),
+            (TODO, set(), INITIAL_BODY, [blocker], "#12"),
+            (IN_PROGRESS, set(), INITIAL_BODY, [], "нет сохранённого состояния"),
+        )
+        for status, labels, body, dependencies, expected in cases:
+            with self.subTest(status=status, reason=expected):
+                pilot.status, pilot.labels, pilot.body = status, labels, body
+                pilot.dependencies[11] = dependencies
+                with patch.object(manager, "process", side_effect=AssertionError("development started")):
+                    self.assertIn(expected, manager.tick(requested=11))
+        self.assertEqual(pilot.status_writes, [])
+
+    def test_explicit_run_resumes_or_reviews_target_by_its_status(self):
+        pilot = self.pilot
+        manager = pilot.coordinator
+        pilot.status = IN_PROGRESS
+        manager.run_state.start(11, IN_PROGRESS, "feat/issue-11", pilot.worktree)
+        with patch.object(manager, "process", return_value="resumed") as process:
+            self.assertEqual(manager.tick(requested=11), "resumed")
+        self.assertEqual(process.call_args.args[0].number, 11)
+        self.assertEqual(process.call_args.kwargs, {"resume": True})
+
+        pilot.status = IN_REVIEW
+        with patch.object(manager, "review", return_value="reviewed") as review:
+            self.assertEqual(manager.tick(requested=11), "reviewed")
+        self.assertEqual(review.call_args.args[0].number, 11)
+
+    def test_full_development_slot_blocks_todo_but_allows_recovery(self):
+        pilot = self.pilot
+        manager = pilot.coordinator
+        pilot.status = IN_PROGRESS
+        pilot.more_issues = [{
+            **pilot.issue_data(), "number": 12,
+            "status": {"name": TODO, "id": pilot.status_ids[TODO]},
+        }]
+        with patch.object(manager, "process", return_value="resumed") as process:
+            self.assertIn("лимит активных разработок", manager.tick())
+            process.assert_not_called()
+            manager.run_state.start(11, IN_PROGRESS, "feat/issue-11", pilot.worktree)
+            self.assertEqual(manager.tick(), "resumed")
+        self.assertEqual(process.call_args.args[0].number, 11)
+        self.assertEqual(process.call_args.kwargs, {"resume": True})
+
+    def test_review_waiting_for_developer_does_not_block_recovery(self):
+        pilot = self.pilot
+        pilot.status = IN_PROGRESS
+        manager = pilot.coordinator
+        pilot.more_issues = [{
+            **pilot.issue_data(), "number": 12,
+            "status": {"name": IN_REVIEW, "id": pilot.status_ids[IN_REVIEW]},
+        }]
+        manager.run_state.start(11, IN_PROGRESS, "feat/issue-11", pilot.worktree)
+        with (
+            patch.object(manager, "review", side_effect=coordinator.DevelopmentSlotUnavailable("waiting")) as review,
+            patch.object(manager, "process", return_value="resumed") as process,
+        ):
+            self.assertEqual(manager.tick(), "resumed")
+        self.assertEqual(review.call_args.args[0].number, 12)
+        self.assertEqual(process.call_args.args[0].number, 11)
+
     def test_native_priority_field_orders_todo_and_ignores_priority_labels(self):
         pilot = self.pilot
         issue_client = pilot.coordinator.issues

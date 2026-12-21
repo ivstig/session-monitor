@@ -144,17 +144,18 @@ class NativeIssues:
                 raise StatusAPIError(f"Issue #{number}: GitHub вернул некорректную зависимость.") from None
         return blockers
 
+    def open_blockers(self, number: int) -> list[NativeIssue]:
+        return [
+            blocker for blocker in self.blocked_by(number)
+            if blocker.state == "OPEN" and blocker.status != DONE
+        ]
+
     def ready_todo(self, issues: list[NativeIssue]) -> list[NativeIssue]:
-        eligible = [issue for issue in issues if OPERATOR_LABEL not in issue.labels]
-        priorities = {issue.number: self.priority(issue.number) for issue in eligible}
-        ready = []
-        for issue in eligible:
-            if any(
-                blocker.state == "OPEN" and blocker.status != DONE
-                for blocker in self.blocked_by(issue.number)
-            ):
-                continue
-            ready.append(issue)
+        ready = [
+            issue for issue in issues
+            if OPERATOR_LABEL not in issue.labels and not self.open_blockers(issue.number)
+        ]
+        priorities = {issue.number: self.priority(issue.number) for issue in ready}
         return sorted(
             ready,
             key=lambda issue: (PRIORITY_ORDER.get(priorities[issue.number], len(PRIORITY_ORDER)), issue.number),
