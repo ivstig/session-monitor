@@ -31,7 +31,7 @@ from app.issue_status import (
 from app.issue_status import IN_PROGRESS as NATIVE_IN_PROGRESS
 from app.issue_status import TODO as NATIVE_TODO
 from app.process_secrets import GH_TOKENS, child_env, is_app_credential, redact
-from app.recovery import RunStateStore
+from app.recovery import RunCheckpoint, RunStateStore
 from app.review_app import (
     APP_ID_ENV,
     COORDINATOR_APP_ID_ENV,
@@ -375,9 +375,7 @@ class Coordinator:
     def block(self, number: int, stage: str, reason: str) -> None:
         if self.native:
             self.issues.block(number)
-            if stage == self.in_progress:
-                reason += "\n\nПеред повторной разработкой проверь ветку и worktree, затем верни задачу в Todo."
-            reason += f"\n\nПосле решения сними лейбл `{OPERATOR_LABEL}`, чтобы возобновить обработку."
+            reason += f"\n\nПосле решения сними лейбл `{OPERATOR_LABEL}`. Работа продолжится с сохранённого этапа."
         else:
             self.transition(number, stage, NEEDS_HUMAN)
         try:
@@ -470,6 +468,48 @@ class Coordinator:
         why = result.get("why")
         return why.strip() if isinstance(why, str) else "", summary.strip() if isinstance(summary, str) else ""
 
+    def check_registered_worktree(self, branch: str, worktree: Path) -> bool:
+        if worktree.resolve() != worktree:
+            raise RuntimeError(f"Неожиданный путь worktree {worktree}. Проверь его перед продолжением.")
+        expected = f"branch refs/heads/{branch}"
+        entries = self.git("worktree", "list", "--porcelain", "-z", capture=True)
+        for entry in entries.split("\0\0"):
+            directory, *properties = entry.split("\0")
+            if not directory.startswith("worktree "):
+                continue
+            registered_path = Path(directory.removeprefix("worktree "))
+            if registered_path == worktree:
+                if expected not in properties or not worktree.is_dir():
+                    raise RuntimeError(f"Worktree {worktree} недоступен или занят другой веткой.")
+                common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+                if (
+                    Path(self.git(*common, cwd=worktree, capture=True))
+                    != Path(self.git(*common, capture=True))
+                    or self.git("branch", "--show-current", cwd=worktree, capture=True) != branch
+                ):
+                    raise RuntimeError(f"Содержимое worktree {worktree} не соответствует ветке {branch}.")
+                return True
+            if expected in properties:
+                raise RuntimeError(f"Ветка {branch} уже открыта в другом worktree: {registered_path}.")
+        if worktree.exists():
+            raise RuntimeError(f"Для задачи уже существует путь worktree {worktree}. Проверь его перед запуском: он не зарегистрирован.")
+        return False
+
+    def published_pull(self, issue: Issue, branch: str, worktree: Path, checkpoint: RunCheckpoint) -> str | None:
+        pull = self.find_pull_request(issue.number)
+        if pull is None:
+            if checkpoint.pr_url:
+                raise RuntimeError(f"Сохранённый PR {checkpoint.pr_url} больше не открыт. Проверь его перед продолжением.")
+            return None
+        if checkpoint.pr_url and checkpoint.pr_url != pull.url:
+            raise RuntimeError(f"Открытый PR {pull.url} отличается от сохранённого {checkpoint.pr_url}.")
+        if self.git("rev-parse", f"refs/heads/{branch}", capture=True) != pull.head:
+            raise RuntimeError(f"Локальная ветка разошлась с PR {pull.url}. Проверь её перед продолжением.")
+        if worktree.exists() and self.git("status", "--porcelain", cwd=worktree, capture=True):
+            raise RuntimeError(f"У PR {pull.url} есть незакоммиченные правки в worktree. Проверь их перед продолжением.")
+        self.run_state.checkpoint(issue.number, "pr-created", pr_url=pull.url)
+        return pull.url
+
     def _develop(
         self, issue: Issue, branch: str, worktree: Path,
         pull: PullRequest | None = None, notes: str = "",
@@ -480,32 +520,35 @@ class Coordinator:
             raise RuntimeError("Статус задачи изменился до запуска Codex.")
         if not has_criteria(current.body):
             raise RuntimeError("В обновлённом описании отсутствует чек-лист Done when.")
-        if pull is None:
-            if worktree.exists():
-                current_branch = self.git("branch", "--show-current", cwd=worktree, capture=True)
-                if current_branch != branch:
-                    raise RuntimeError(f"Сохранённый worktree занят веткой {current_branch}.")
-            else:
-                self.git("worktree", "add", "-b", branch, str(worktree), "origin/main")
-        else:
+        checkpoint = self.run_state.get(issue.number)
+        phase = checkpoint.phase if checkpoint else "started"
+        if checkpoint is not None and phase in {"pushed", "pr-created"}:
+            published = self.published_pull(issue, branch, worktree, checkpoint)
+            if published is not None:
+                return published
+
+        if pull is not None:
             self.git("fetch", "origin", f"refs/heads/{branch}")
             if self.git("rev-parse", "FETCH_HEAD", capture=True) != pull.head:
                 raise RuntimeError("Ветка PR изменилась перед доработкой.")
-            local = self.git("branch", "--list", branch, capture=True)
+        local = self.git("branch", "--list", branch, capture=True)
+        if pull is not None and local:
+            head = self.git("rev-parse", f"refs/heads/{branch}", capture=True)
+            if head != pull.head and (
+                phase not in {"validated", "checks-reported", "committed"}
+                or self.git("rev-parse", f"{head}^", capture=True) != pull.head
+            ):
+                raise RuntimeError("Локальная ветка разошлась с PR. Проверь её перед доработкой.")
+        if not worktree.exists():
             if local:
-                if self.git("rev-parse", f"refs/heads/{branch}", capture=True) != pull.head:
-                    raise RuntimeError("Локальная ветка разошлась с PR. Проверь её перед доработкой.")
-                if worktree.exists():
-                    current_branch = self.git("branch", "--show-current", cwd=worktree, capture=True)
-                    if current_branch != branch:
-                        raise RuntimeError(f"Существующий worktree занят веткой {current_branch}.")
-                else:
-                    self.git("worktree", "add", str(worktree), branch)
+                if pull is None and phase in {"started", "in-progress"}:
+                    raise RuntimeError(f"Ветка {branch} уже существует без worktree. Проверь её перед продолжением.")
+                self.git("worktree", "add", str(worktree), branch)
+            elif phase not in {"started", "in-progress"}:
+                raise RuntimeError(f"Сохранённая ветка {branch} отсутствует. Проверь состояние работы.")
             else:
-                self.git("worktree", "add", "-b", branch, str(worktree), pull.head)
+                self.git("worktree", "add", "-b", branch, str(worktree), pull.head if pull else "origin/main")
         base = self.git("rev-parse", "HEAD", cwd=worktree, capture=True)
-        checkpoint = self.run_state.get(issue.number)
-        phase = checkpoint.phase if checkpoint else "started"
         if phase in {"started", "in-progress", "worktree-ready"}:
             self.run_state.checkpoint(issue.number, "worktree-ready")
             self.stage_comment(
@@ -587,18 +630,12 @@ class Coordinator:
             self.stage_comment(issue.number, f"push:{branch}:{head[:12]}", f"Отправлена ветка {branch}.")
         if pull is not None:
             return pull.url
-        existing = json.loads(self.gh(
-            "pr", "list", "--state", "open", "--head", branch, "--json", "number,url",
-            capture=True,
-        ))
-        if len(existing) > 1:
-            raise RuntimeError(f"Для ветки {branch} найдено несколько PR; требуется оператор.")
-        if existing:
-            url = existing[0].get("url")
-            if isinstance(url, str) and url.startswith(f"https://github.com/{self.repo}/pull/"):
-                self.run_state.checkpoint(issue.number, "pr-created", pr_url=url)
-                return url
-            raise RuntimeError("GitHub вернул некорректную ссылку существующего PR.")
+        checkpoint = self.run_state.get(issue.number)
+        if checkpoint is None:
+            raise RuntimeError(f"Не удалось сохранить состояние Issue #{issue.number} после push.")
+        existing = self.published_pull(issue, branch, worktree, checkpoint)
+        if existing is not None:
+            return existing
         body = pr_description(issue.number, why, summary)
         if self.coordinator_app is not None:
             response = self.coordinator_app.create_pull_request(current.title, body, branch, "main")
@@ -622,43 +659,34 @@ class Coordinator:
             return f"Issue #{issue.number} ждёт критериев готовности."
 
         checkpoint = self.run_state.get(issue.number)
-        if resume:
-            if checkpoint is None:
-                raise RuntimeError(f"Issue #{issue.number}: нет сохранённого состояния запуска.")
-            if checkpoint.exhausted and OPERATOR_LABEL not in issue.labels:
-                self.run_state.reset_after_operator_action(issue.number, status)
-                checkpoint = self.run_state.get(issue.number)
-            elif checkpoint.exhausted:
-                return f"Issue #{issue.number}: ждёт решения оператора с меткой {OPERATOR_LABEL}."
-            if checkpoint.retry_at is not None and checkpoint.retry_at > time.time():
-                return f"Issue #{issue.number}: повтор назначен на {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(checkpoint.retry_at))}."
-            branch = checkpoint.branch
-            worktree = Path(checkpoint.worktree)
-            if branch != f"feat/issue-{issue.number}" or worktree != self.root.parent / f"wt-issue-{issue.number}":
-                raise RuntimeError(f"Issue #{issue.number}: сохранённые пути worktree не прошли проверку.")
-        else:
-            branch = f"feat/issue-{issue.number}"
-            worktree = self.root.parent / f"wt-issue-{issue.number}"
-            if checkpoint is not None and checkpoint.retry_at is not None and checkpoint.retry_at > time.time():
-                return f"Issue #{issue.number}: повтор назначен на {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(checkpoint.retry_at))}."
-            if checkpoint is not None and checkpoint.exhausted:
-                if OPERATOR_LABEL in issue.labels:
-                    return f"Issue #{issue.number}: ждёт решения оператора с меткой {OPERATOR_LABEL}."
-                self.run_state.reset_after_operator_action(issue.number, status)
-            self.run_state.start(issue.number, status, branch, worktree)
+        if resume and checkpoint is None:
+            raise RuntimeError(f"Issue #{issue.number}: нет сохранённого состояния запуска.")
+        if checkpoint is not None and checkpoint.retry_at is not None and checkpoint.retry_at > time.time():
+            retry_at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(checkpoint.retry_at))
+            return f"Issue #{issue.number}: повтор назначен на {retry_at}."
+        branch = f"feat/issue-{issue.number}"
+        worktree = self.root.parent / f"wt-issue-{issue.number}"
+        if checkpoint is not None and checkpoint.exhausted:
+            self.run_state.reset_after_operator_action(issue.number, status)
+        checkpoint = self.run_state.start(
+            issue.number, status, branch, worktree, pr_url=pull.url if pull is not None else "",
+        )
         stage = status
         try:
-            if worktree.resolve() != worktree or (worktree.exists() and not resume):
-                raise RuntimeError(f"Для Issue #{issue.number} уже существует путь worktree. Проверь его перед запуском.")
-            if resume and worktree.exists():
-                current_branch = self.git("branch", "--show-current", cwd=worktree, capture=True)
-                if current_branch != branch:
-                    raise RuntimeError(f"Issue #{issue.number}: сохранённый worktree находится в ветке {current_branch}.")
+            if (checkpoint.branch, Path(checkpoint.worktree)) != (branch, worktree):
+                raise RuntimeError(f"Issue #{issue.number}: сохранённые ветка или путь worktree не прошли проверку.")
+            existing_worktree = self.check_registered_worktree(branch, worktree)
+            if not existing_worktree and checkpoint.phase in {"main-conflict", "codex-running", "developed"}:
+                raise RuntimeError(f"Сохранённый worktree {worktree} отсутствует. Проверь локальные изменения.")
+            if checkpoint.pr_url and pull is None and checkpoint.phase not in {"pushed", "pr-created"}:
+                pull = self.pull_request(issue.number)
+                if pull.url != checkpoint.pr_url:
+                    raise RuntimeError(f"Открытый PR {pull.url} отличается от сохранённого {checkpoint.pr_url}.")
             self.git("fetch", "origin", "main")
             if not resume:
                 self.transition(issue.number, status, self.in_progress)
             stage = self.in_progress
-            if not resume:
+            if checkpoint.phase == "started":
                 self.run_state.checkpoint(issue.number, "in-progress")
             if ci_failure is not None:
                 self.comment(issue.number, f"Возвращаю PR в работу после сбоя CI. {ci_failure}")
@@ -672,9 +700,8 @@ class Coordinator:
             except (StatusAPIError, RuntimeError, subprocess.SubprocessError, OSError):
                 raise
             stage = self.in_review
-            if worktree.resolve() != worktree or worktree.parent != self.root.parent:
-                raise RuntimeError("Неожиданный путь worktree. Удали его вручную после проверки.")
-            self.git("worktree", "remove", str(worktree))
+            if self.check_registered_worktree(branch, worktree):
+                self.git("worktree", "remove", str(worktree))
             head = self.git("rev-parse", f"refs/heads/{branch}", capture=True)
             self.stage_comment(
                 issue.number, f"pr-review:{branch}:{head[:12]}",
@@ -719,17 +746,24 @@ class Coordinator:
         return f"Issue #{issue.number} передан на ревью."
 
     def pull_request(self, issue_number: int) -> PullRequest:
+        pull = self.find_pull_request(issue_number)
+        if pull is None:
+            raise RuntimeError(f"Для ветки feat/issue-{issue_number} нужен один открытый PR в main.")
+        return pull
+
+    def find_pull_request(self, issue_number: int) -> PullRequest | None:
         branch = f"feat/issue-{issue_number}"
         fields = (
             "number,url,headRefOid,baseRefOid,author,baseRefName,headRefName,"
             "isCrossRepository,isDraft,closingIssuesReferences,mergeable,mergeStateStatus"
         )
         matches = json.loads(self.gh(
-            "pr", "list", "--state", "open", "--base", "main", "--head", branch,
-            "--json", fields, capture=True,
+            "pr", "list", "--state", "open", "--head", branch, "--json", fields, capture=True,
         ))
+        if not matches:
+            return None
         if len(matches) != 1:
-            raise RuntimeError(f"Для ветки {branch} нужен один открытый PR в main.")
+            raise RuntimeError(f"Для ветки {branch} найдено несколько PR; требуется оператор.")
         item = matches[0]
         linked_url = f"https://github.com/{self.repo}/issues/{issue_number}"
         if (item["headRefName"] != branch or item["baseRefName"] != "main"
@@ -883,7 +917,10 @@ class Coordinator:
                     self.run_state.clear_pending_comment(issue.number)
             except (RuntimeError, subprocess.SubprocessError, OSError, StatusAPIError, ValueError):
                 pass
-            return f"Issue #{issue.number}: лимит повторов исчерпан; требуется оператор."
+            return (
+                f"Issue #{issue.number}: лимит повторов исчерпан. Причина: {checkpoint.reason} "
+                f"Проверь сохранённую работу и после решения сними {OPERATOR_LABEL}."
+            )
         try:
             self.flush_recovery_comment(issue.number)
         except (RuntimeError, subprocess.SubprocessError, OSError, StatusAPIError, GitHubAppAPIError):

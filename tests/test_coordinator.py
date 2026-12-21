@@ -1076,8 +1076,87 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertEqual(pilot.status, TODO)
         self.assertIn(OPERATOR_LABEL, pilot.labels)
         self.assertIn("Проверь его перед запуском", pilot.comments[-1])
-        pilot.coordinator.tick()
-        self.assertEqual(pilot.development_runs, 0)
+
+    def test_registered_dirty_worktree_is_reused_after_old_todo_instruction(self):
+        pilot = self.pilot
+        pilot.status = TODO
+        pilot.fail_check = True
+        with patch.object(coordinator.time, "time", return_value=1000):
+            pilot.coordinator.tick()
+        checkpoint = pilot.coordinator.run_state.get(11)
+        self.assertEqual(checkpoint.phase, "developed")
+        self.assertTrue(git(pilot.worktree, "status", "--porcelain"))
+
+        pilot.status = TODO
+        pilot.fail_check = False
+        self.restart_coordinator()
+        with patch.object(coordinator.time, "time", return_value=checkpoint.retry_at):
+            pilot.coordinator.tick()
+        self.assertEqual(pilot.development_runs, 1)
+        self.assertEqual(pilot.pr_created, 1)
+        self.assertEqual(git(pilot.coordinator.root, "show", "origin/feat/issue-11:README.md"), "After")
+
+    def test_existing_worktree_on_another_branch_preserves_changes(self):
+        pilot = self.pilot
+        pilot.status = TODO
+        git(pilot.coordinator.root, "worktree", "add", "-b", "other-task", str(pilot.worktree), "HEAD")
+        saved = pilot.worktree / "uncommitted.txt"
+        saved.write_text("Keep this\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "занят другой веткой"):
+            pilot.coordinator.tick()
+        self.assertEqual(saved.read_text(encoding="utf-8"), "Keep this\n")
+        self.assertEqual(pilot.status, TODO)
+        self.assertIn(OPERATOR_LABEL, pilot.labels)
+        self.assertEqual(pilot.pr_created, 0)
+
+    def test_pr_created_before_checkpoint_is_reused_without_developing_or_pushing_again(self):
+        pilot = self.pilot
+        pilot.status = TODO
+        pilot.auto_review = False
+        manager = pilot.coordinator
+        checkpoint = manager.run_state.checkpoint
+
+        def stop_after_pr(issue, phase, *, pr_url=None):
+            if phase == "pr-created":
+                raise subprocess.CalledProcessError(1, ("checkpoint",), stderr="process stopped")
+            return checkpoint(issue, phase, pr_url=pr_url)
+
+        with patch.object(manager.run_state, "checkpoint", side_effect=stop_after_pr), patch.object(
+            coordinator.time, "time", return_value=1000,
+        ):
+            manager.tick()
+        self.assertEqual(pilot.status, IN_PROGRESS)
+        self.assertEqual(manager.run_state.get(11).phase, "pushed")
+        self.assertEqual(pilot.pr_created, 1)
+        self.restart_coordinator()
+        manager = pilot.coordinator
+        with patch.object(coordinator.time, "time", return_value=manager.run_state.get(11).retry_at), patch.object(
+            manager, "git", wraps=manager.git,
+        ) as git_calls:
+            self.assertIn("передан на ревью", manager.tick())
+        self.assertFalse(any(call.args[0] == "push" for call in git_calls.call_args_list))
+        self.assertEqual(pilot.development_runs, 1)
+        self.assertEqual(pilot.pr_created, 1)
+        self.assertEqual(pilot.status, IN_REVIEW)
+
+    def test_clearing_operator_block_resumes_without_status_change(self):
+        pilot = self.pilot
+        pilot.status = TODO
+        pilot.developer_outcome = "needs-human"
+        with self.assertRaisesRegex(RuntimeError, "запросил решение"):
+            pilot.coordinator.tick()
+        self.assertEqual(pilot.status, IN_PROGRESS)
+        self.assertTrue(pilot.worktree.exists())
+        self.assertNotIn("верни задачу в Todo", pilot.comments[-1])
+        self.assertIn(OPERATOR_LABEL, pilot.labels)
+        pilot.labels.remove(OPERATOR_LABEL)
+        self.restart_coordinator()
+        with patch.object(pilot.coordinator, "run_codex", return_value=("Причина", "Изменение")) as develop:
+            self.assertIn("передан на ревью", pilot.coordinator.tick())
+        develop.assert_called_once()
+        self.assertEqual(pilot.status_writes, [IN_PROGRESS])
+        self.assertEqual(pilot.pr_created, 1)
+
 
 
 class CoordinatorTests(unittest.TestCase):
