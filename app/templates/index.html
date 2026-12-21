@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Session Monitor</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='/dashboard.css') }}">
+  <script defer src="{{ url_for('static', path='/dashboard.js') }}"></script>
+  <script defer
+          src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.11/dist/htmx.min.js"
+          integrity="sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg"
+          crossorigin="anonymous"></script>
+</head>
+<body>
+  <main class="shell">
+    <div id="dashboard" hx-get="/dashboard?preserve_search=true" hx-trigger="every 30s"
+         hx-include="#applied-session-filters"
+         hx-sync="this:drop" hx-disinherit="hx-include hx-sync">
+      {% include "dashboard.html" %}
+    </div>
+  </main>
+</body>
+</html>

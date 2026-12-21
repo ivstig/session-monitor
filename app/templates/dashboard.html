@@ -1,0 +1,248 @@
+{% macro status_badge(value) %}
+  <span class="badge {{ value }}"><span class="dot"></span>{{ labels[value] }}</span>
+{% endmacro %}
+
+<div id="applied-session-filters" hidden>
+  <input type="hidden" name="q" value="{{ filters.q }}">
+  <input type="hidden" name="project" value="{{ filters.project }}">
+  <input type="hidden" name="status" value="{{ filters.status }}">
+</div>
+
+<header class="page-header">
+  <div>
+    <h1>Session Monitor</h1>
+    <p class="check-time">
+      {% if last_checked %}
+        Последняя проверка <time datetime="{{ last_checked.isoformat() }}">{{ last_checked | local_time(seconds=true) }}</time>
+      {% else %}
+        Ожидается первая проверка
+      {% endif %}
+    </p>
+  </div>
+</header>
+
+<section class="section diagnostics" aria-labelledby="diagnostics-heading">
+  <div class="section-header">
+    <h2 id="diagnostics-heading">Диагностика запуска</h2>
+    <form method="post" action="/api/refresh?{{ filter_query }}"
+          hx-post="/api/refresh?{{ filter_query }}" hx-target="#dashboard" hx-sync="#dashboard:replace"
+          hx-disabled-elt="find button">
+      <button class="button button-secondary" type="submit">Повторить проверку</button>
+    </form>
+  </div>
+  <div aria-live="polite">
+    <dl>
+      <dt>Папка журналов Codex</dt>
+      <dd><code>{{ sessions_dir }}</code><br>{{ log_check }}</dd>
+      {% for label, message in pipeline.checks.items() %}
+        <dt>{{ label }}</dt>
+        <dd>{{ message }}</dd>
+      {% endfor %}
+      {% if pipeline.message and not pipeline.groups %}
+        <dt>GitHub Issues</dt>
+        <dd>{{ pipeline.message }}</dd>
+      {% endif %}
+    </dl>
+    <p class="diagnostics-time">
+      Последняя успешная проверка
+      {% if last_successful_check %}
+        <time datetime="{{ last_successful_check.isoformat() }}">{{ last_successful_check | local_time(seconds=true) }}</time>
+      {% else %}
+        ещё не выполнялась
+      {% endif %}
+    </p>
+  </div>
+</section>
+
+<section class="section" aria-labelledby="coordinator-schedule-heading">
+  <div class="section-header">
+    <h2 id="coordinator-schedule-heading">Расписание Координатора</h2>
+    <span class="badge {{ 'running' if coordinator_schedule.running else 'idle' }}">
+      {{ 'Выполняется' if coordinator_schedule.running else ('На паузе' if coordinator_schedule.paused else 'Активно') }}
+    </span>
+  </div>
+  <p>Monitor запускается вручную. При первом запуске Monitor Scheduler сразу запускает один проход Координатора, затем — по интервалу. Во время работы Monitor он запускает Координатор без `--watch`.</p>
+  <div class="section-header">
+    <form class="filter-form" method="post" action="/api/coordinator/schedule"
+          hx-post="/api/coordinator/schedule" hx-target="#dashboard" hx-sync="#dashboard:replace">
+      <label class="filter-field" for="coordinator-interval">
+        Интервал, часы
+        <input id="coordinator-interval" name="interval_hours" type="number" min="1" max="168"
+               list="coordinator-interval-presets" value="{{ coordinator_schedule.interval_hours }}">
+        <datalist id="coordinator-interval-presets">
+          <option value="1"></option><option value="8"></option><option value="24"></option>
+        </datalist>
+      </label>
+      <button class="button button-secondary" type="submit">Сохранить</button>
+    </form>
+    <form method="post" action="/api/coordinator/schedule"
+          hx-post="/api/coordinator/schedule" hx-target="#dashboard" hx-sync="#dashboard:replace">
+      <input type="hidden" name="paused" value="{{ 'false' if coordinator_schedule.paused else 'true' }}">
+      <button class="button button-secondary" type="submit">
+        {{ 'Возобновить' if coordinator_schedule.paused else 'Пауза' }}
+      </button>
+    </form>
+  </div>
+  <dl>
+    {% if coordinator_scheduler_error %}
+      <dt>Ошибка Scheduler</dt>
+      <dd>{{ coordinator_scheduler_error }}</dd>
+    {% endif %}
+    <dt>Последний запуск</dt>
+    <dd>{% if coordinator_schedule.last_started %}<time datetime="{{ coordinator_schedule.last_started.isoformat() }}">{{ coordinator_schedule.last_started | local_time(seconds=true) }}</time>{% else %}Ещё не запускался{% endif %}</dd>
+    <dt>Следующий запуск</dt>
+    <dd>{% if coordinator_schedule.next_run %}<time datetime="{{ coordinator_schedule.next_run.isoformat() }}">{{ coordinator_schedule.next_run | local_time(seconds=true) }}</time>{% else %}Не запланирован{% endif %}</dd>
+    <dt>Причина пропуска</dt>
+    <dd>{{ coordinator_schedule.skip_reason or 'Нет пропущенных запусков.' }}</dd>
+    {% if coordinator_schedule.last_result %}
+      <dt>Результат последнего запуска</dt>
+      <dd>{{ coordinator_schedule.last_result }}</dd>
+    {% endif %}
+  </dl>
+</section>
+
+{% if notice %}
+  <p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+
+<section class="metrics" aria-label="Сессии по статусам">
+  {% for value, label in labels.items() %}
+    <article class="metric {{ value }}">
+      <div class="metric-label"><span class="dot"></span>{{ label }}</div>
+      <strong>{{ counts[value] }}</strong>
+    </article>
+  {% endfor %}
+</section>
+
+<section class="section" aria-labelledby="needs-input-heading">
+  <h2 id="needs-input-heading">Needs your input</h2>
+  {% if waiting %}
+    <div class="waiting-list">
+      {% for session in waiting %}
+        {% set endpoint = request.url_for('dismiss_session', session_id=session.session_id) %}
+        {% set action = endpoint.path ~ '?' ~ filter_query ~ '&expected_mtime=' ~ session.file_mtime_ns %}
+        {% set since = session.waiting_since or session.last_activity %}
+        {% set reason, prompt = session.waiting_prompt() %}
+        <article class="waiting-card">
+          <div class="waiting-meta">
+            <span class="project" title="{{ session.cwd }}">{{ session.cwd | project_name }}</span>
+            <span class="wait-age">{{ labels.waiting }} · <time datetime="{{ since.isoformat() }}">{{ since | duration(now) }}</time></span>
+          </div>
+          <h3>{{ session.title }}</h3>
+          <p class="waiting-reason">{{ reason }}</p>
+          <form method="post" action="{{ action }}" hx-post="{{ action }}" hx-target="#dashboard"
+                hx-sync="#dashboard:replace">
+            <button id="dismiss-{{ session.session_id }}" type="submit" class="button button-secondary">Не требует ответа</button>
+          </form>
+          {% if prompt %}
+            {% set request_key = session.waiting_request_line or since.isoformat() %}
+            <details id="waiting-request-{{ session.session_id }}-{{ request_key }}" class="waiting-request">
+              <summary id="waiting-summary-{{ session.session_id }}">Полный текст запроса</summary>
+              <p>{{ prompt }}</p>
+            </details>
+          {% endif %}
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="empty-state">Сейчас ни одна сессия не ждёт ответа.</p>
+  {% endif %}
+</section>
+
+<section class="section" aria-labelledby="sessions-heading">
+  <div class="section-header">
+    <h2 id="sessions-heading">All sessions</h2>
+    <form id="session-filters" class="filter-form" method="get" action="/" hx-get="/dashboard"
+          hx-trigger="submit, change from:#project-filter, change from:#status-filter"
+          hx-target="#dashboard" hx-sync="#dashboard:replace">
+      <label class="filter-field" for="session-search">
+        Название
+        <input id="session-search" name="q" type="search" value="{{ filters.q }}"{% if preserve_search %} hx-preserve{% endif %}>
+      </label>
+      <label class="filter-field" for="project-filter">
+        Проект
+        <select id="project-filter" name="project">
+          <option value="">Все проекты</option>
+          {% for path, label in projects %}
+            <option value="{{ path }}"{% if filters.project == path %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="filter-field" for="status-filter">
+        Статус
+        <select id="status-filter" name="status" onchange="if (!window.htmx) this.form.submit()">
+          <option value="all"{% if filters.status == 'all' %} selected{% endif %}>All</option>
+          {% for value, label in labels.items() %}
+            <option value="{{ value }}"{% if filters.status == value %} selected{% endif %}>
+              {{ "Waiting" if value == "waiting" else label }}
+            </option>
+          {% endfor %}
+        </select>
+      </label>
+      <button class="button button-secondary" type="submit">Найти</button>
+    </form>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">Сессия</th>
+          <th scope="col">Проект</th>
+          <th scope="col">Статус</th>
+          <th scope="col">Последняя активность</th>
+          <th scope="col">Что произошло</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for session in sessions %}
+          <tr>
+            <th scope="row">{{ session.title }}</th>
+            <td title="{{ session.cwd }}">{{ session.cwd | project_name }}</td>
+            <td>{{ status_badge(session.status) }}</td>
+            <td><time datetime="{{ session.last_activity.isoformat() }}">{{ session.last_activity | local_time }}</time></td>
+            <td>{{ session.what_happened }}</td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="5" class="table-empty">
+              {% if filters_active %}
+                По выбранным фильтрам сессии не найдены.
+                <a href="/" hx-get="/dashboard" hx-target="#dashboard" hx-sync="#dashboard:replace">
+                  Сбросить фильтры
+                </a>
+              {% else %}
+                Сессий за последние 48 часов нет.
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="section" aria-labelledby="pipeline-heading">
+  <h2 id="pipeline-heading">GitHub Pipeline</h2>
+  {% if pipeline.groups %}
+    {% if pipeline.message %}<p class="empty-state">{{ pipeline.message }}</p>{% endif %}
+    <div class="pipeline">
+      {% for key, issues in pipeline.groups.items() %}
+        <article class="pipeline-group">
+          <header><h3>{{ pipeline_names.get(key, key) }}</h3><span>{{ issues | length }}</span></header>
+          {% if issues %}
+            <ul>
+              {% for issue in issues %}
+                <li>
+                  <a href="{{ issue.url }}">#{{ issue.number }} {{ issue.title }}</a>
+                  {% if issue.needs_operator %}<span> · Нужен оператор</span>{% endif %}
+                </li>
+              {% endfor %}
+            </ul>
+          {% endif %}
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="empty-state">Состояние GitHub указано в <a href="#diagnostics-heading">диагностике запуска</a>.</p>
+  {% endif %}
+</section>

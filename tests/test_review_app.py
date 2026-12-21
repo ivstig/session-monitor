@@ -1,0 +1,89 @@
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
+
+from app import review_app
+
+
+def test_readiness_uses_scoped_reviewer_token_to_read_pull_requests():
+    app = review_app.ReviewApp("acme/demo", "123", "test-key")
+    expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    with patch.object(review_app.jwt, "encode", return_value="app-jwt"), patch.object(
+        review_app, "_request", side_effect=[
+            {"slug": "demo-reviewer"}, {"id": 88}, {"token": "reviewer-token", "expires_at": expires}, [],
+        ],
+    ) as request:
+        app.check_ready()
+    assert request.call_args.args == ("/repos/acme/demo/pulls?per_page=1", "reviewer-token")
+
+
+def test_installation_token_is_scoped_cached_and_refreshed():
+    app = review_app.ReviewApp("acme/demo", "123", "test-key")
+    expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    with patch.object(review_app.jwt, "encode", return_value="app-jwt") as encode, patch.object(
+        review_app, "_request", side_effect=[
+            {"slug": "demo-reviewer"}, {"id": 88}, {"token": "first", "expires_at": expires},
+            [], {"id": 88}, {"token": "second", "expires_at": expires}, {"state": "APPROVED"},
+        ],
+    ) as request:
+        assert app.login() == "demo-reviewer[bot]"
+        assert app.reviews(12) == []
+        assert encode.call_count == 1
+        app._expires = 0
+        assert app.submit(12, "commit", "APPROVE", "Checked") == {"state": "APPROVED"}
+
+    assert encode.call_count == 2
+    assert request.call_args_list[2].args == (
+        "/app/installations/88/access_tokens", "app-jwt",
+        {"repositories": ["demo"], "permissions": {"pull_requests": "write"}},
+    )
+    assert request.call_args.args == (
+        "/repos/acme/demo/pulls/12/reviews", "second",
+        {"commit_id": "commit", "event": "APPROVE", "body": "Checked"},
+    )
+
+
+def test_coordinator_app_requests_only_issue_and_pull_request_write_permissions():
+    app = review_app.CoordinatorApp("acme/demo", "456", "coordinator-key")
+    expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    with patch.object(review_app.jwt, "encode", return_value="coordinator-jwt"), patch.object(
+        review_app, "_request", side_effect=[
+            {"slug": "demo-coordinator"}, {"id": 88},
+            {"token": "coordinator-token", "expires_at": expires}, [], [], {"ref": "refs/heads/main"},
+            {"html_url": "https://github.com/acme/demo/pull/42"},
+            {"html_url": "https://github.com/acme/demo/issues/42"},
+        ],
+    ) as request:
+        app.check_ready()
+        assert app.login() == "demo-coordinator[bot]"
+        created_pr = app.create_pull_request("Fix CI", "Closes #42", "feat/issue-42", "main")
+        created_issue = app.create_issue("CI failed", "Details")
+
+    token_call = request.call_args_list[2].args
+    assert token_call == (
+        "/app/installations/88/access_tokens", "coordinator-jwt",
+        {
+            "repositories": ["demo"],
+            "permissions": {"contents": "read", "issues": "write", "pull_requests": "write"},
+        },
+    )
+    assert request.call_args_list[6].args == (
+        "/repos/acme/demo/pulls", "coordinator-token",
+        {"title": "Fix CI", "body": "Closes #42", "head": "feat/issue-42", "base": "main"},
+        "POST",
+    )
+    assert created_pr["html_url"].endswith("/pull/42")
+    assert created_issue["html_url"].endswith("/issues/42")
+
+
+def test_coordinator_app_merges_only_the_requested_commit():
+    app = review_app.CoordinatorApp("acme/demo", "456", "coordinator-key")
+    with patch.object(
+        app, "request", return_value={"merged": True, "sha": "verified-head"},
+    ) as request:
+        result = app.merge_pull_request(42, "verified-head")
+
+    assert result == {"merged": True, "sha": "verified-head"}
+    request.assert_called_once_with(
+        "/repos/acme/demo/pulls/42/merge", "PUT",
+        {"sha": "verified-head", "merge_method": "squash"},
+    )

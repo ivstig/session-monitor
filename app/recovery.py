@@ -1,0 +1,157 @@
+"""Durable checkpoints for interrupted coordinator runs."""
+
+import sqlite3
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+MAX_RECOVERY_ATTEMPTS = 3
+RECOVERY_BACKOFF_SECONDS = (60, 300, 900)
+
+
+@dataclass(frozen=True)
+class RunCheckpoint:
+    issue: int
+    stage: str
+    phase: str
+    attempts: int
+    retry_at: float | None
+    reason: str
+    branch: str
+    worktree: str
+    pr_url: str
+    pending_comment: str
+
+    @property
+    def retry_due(self) -> bool:
+        return self.retry_at is not None and self.retry_at <= time.time()
+
+    @property
+    def exhausted(self) -> bool:
+        return self.attempts >= MAX_RECOVERY_ATTEMPTS
+
+
+class RunStateStore:
+    def __init__(self, path: Path):
+        self.path = path
+
+    def _connect(self):
+        database = sqlite3.connect(self.path, timeout=10)
+        database.execute("""
+            CREATE TABLE IF NOT EXISTS coordinator_runs (
+                issue INTEGER PRIMARY KEY,
+                stage TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                retry_at REAL,
+                reason TEXT NOT NULL DEFAULT '',
+                branch TEXT NOT NULL,
+                worktree TEXT NOT NULL,
+                pr_url TEXT NOT NULL DEFAULT '',
+                pending_comment TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL
+            )
+        """)
+        return database
+
+    @contextmanager
+    def _session(self):
+        database = self._connect()
+        try:
+            yield database
+            database.commit()
+        except Exception:
+            database.rollback()
+            raise
+        finally:
+            database.close()
+
+    def get(self, issue: int) -> RunCheckpoint | None:
+        with self._session() as database:
+            row = database.execute(
+                "SELECT issue, stage, phase, attempts, retry_at, reason, branch, worktree, pr_url, pending_comment "
+                "FROM coordinator_runs WHERE issue = ?", (issue,),
+            ).fetchone()
+        return RunCheckpoint(*row) if row else None
+
+    def start(self, issue: int, stage: str, branch: str, worktree: Path) -> RunCheckpoint:
+        now = time.time()
+        with self._session() as database:
+            database.execute(
+                "INSERT OR IGNORE INTO coordinator_runs "
+                "(issue, stage, phase, branch, worktree, updated_at) VALUES (?, ?, 'started', ?, ?, ?)",
+                (issue, stage, branch, str(worktree), now),
+            )
+            database.execute(
+                "UPDATE coordinator_runs SET stage = ?, updated_at = ? "
+                "WHERE issue = ?", (stage, now, issue),
+            )
+        checkpoint = self.get(issue)
+        if checkpoint is None:
+            raise RuntimeError(f"Не удалось сохранить состояние Issue #{issue}.")
+        return checkpoint
+
+    def checkpoint(self, issue: int, phase: str, *, pr_url: str | None = None) -> None:
+        with self._session() as database:
+            if pr_url is None:
+                database.execute(
+                    "UPDATE coordinator_runs SET phase = ?, updated_at = ? WHERE issue = ?",
+                    (phase, time.time(), issue),
+                )
+            else:
+                database.execute(
+                    "UPDATE coordinator_runs SET phase = ?, pr_url = ?, updated_at = ? WHERE issue = ?",
+                    (phase, pr_url, time.time(), issue),
+                )
+
+    def record_failure(self, issue: int, stage: str, reason: str, *, now: float | None = None) -> RunCheckpoint:
+        now = time.time() if now is None else now
+        with self._session() as database:
+            row = database.execute(
+                "SELECT attempts, branch, worktree, phase, pr_url FROM coordinator_runs WHERE issue = ?",
+                (issue,),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError(f"Не найдено состояние запуска Issue #{issue}.")
+            attempts, branch, worktree, phase, pr_url = row
+            attempts += 1
+            retry_at = None if attempts >= MAX_RECOVERY_ATTEMPTS else now + RECOVERY_BACKOFF_SECONDS[attempts - 1]
+            comment = (
+                f"<!-- session-monitor-recovery:{issue}:{attempts} -->\n"
+                f"Сбой Координатора на этапе `{stage}`. Попытка {attempts}/{MAX_RECOVERY_ATTEMPTS}.\n\n"
+                f"Причина: {reason}\n\n"
+                f"Состояние: фаза `{phase}`, worktree `{worktree}`, ветка `{branch}`.\n"
+                f"PR: {pr_url or 'ещё не создан'}.\n\n"
+                + ("Нужен оператор: лимит повторов исчерпан; проверь сохранённый worktree и возобнови задачу." if retry_at is None
+                   else f"Координатор повторит задачу после {datetime.fromtimestamp(retry_at, UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}.")
+            )
+            database.execute(
+                "UPDATE coordinator_runs SET stage = ?, attempts = ?, retry_at = ?, reason = ?, "
+                "pending_comment = ?, updated_at = ? WHERE issue = ?",
+                (stage, attempts, retry_at, reason, comment, now, issue),
+            )
+        checkpoint = self.get(issue)
+        if checkpoint is None:
+            raise RuntimeError(f"Не удалось сохранить ошибку Issue #{issue}.")
+        return checkpoint
+
+    def clear_pending_comment(self, issue: int) -> None:
+        with self._session() as database:
+            database.execute(
+                "UPDATE coordinator_runs SET pending_comment = '', updated_at = ? WHERE issue = ?",
+                (time.time(), issue),
+            )
+
+    def reset_after_operator_action(self, issue: int, stage: str) -> None:
+        with self._session() as database:
+            database.execute(
+                "UPDATE coordinator_runs SET stage = ?, attempts = 0, retry_at = NULL, reason = '', "
+                "pending_comment = '', updated_at = ? WHERE issue = ?",
+                (stage, time.time(), issue),
+            )
+
+    def clear(self, issue: int) -> None:
+        with self._session() as database:
+            database.execute("DELETE FROM coordinator_runs WHERE issue = ?", (issue,))
