@@ -240,13 +240,7 @@ class Coordinator:
             cwd=self.root, capture=True,
         ) != "true":
             raise RuntimeError("Личному аккаунту нужно право записи в репозиторий.")
-        if requested is not None:
-            if self.native:
-                self.issues.statuses()
-            return
-        if self.native:
-            self.issues.list("open", self.issues.statuses())
-        else:
+        if not self.native and requested is None:
             self.queue(self.todo)
 
     def check_worktree(self) -> None:
@@ -256,7 +250,7 @@ class Coordinator:
         ) as directory:
             path = Path(directory) / "worktree"
             run_command("git", "-c", f"core.hooksPath={Path(directory) / 'hooks'}",
-                        "worktree", "add", "--detach", str(path), "HEAD",
+                        "worktree", "add", "--detach", str(path), "refs/remotes/origin/main",
                         cwd=self.root, capture=True, timeout=30)
             try:
                 with TemporaryDirectory(dir=path, prefix="readiness-") as writable:
@@ -265,17 +259,23 @@ class Coordinator:
                 run_command("git", "worktree", "remove", str(path),
                             cwd=self.root, capture=True, timeout=30)
 
-    def check_readiness(
-        self, reviewer_configured: bool, coordinator_configured: bool = False, *, requested: int | None = None,
-    ) -> bool:
-        def check(name: str, action: str, probe: Callable[[], object]) -> bool:
+    def check_readiness(self, *, requested: int | None = None) -> bool:
+        if self.reviewer is None or self.coordinator_app is None:
+            print("GitHub Apps — ошибка. Настрой установки Reviewer и Coordinator.", file=sys.stderr, flush=True)
+            return False
+
+        def check(name: str, action: str, probe: Callable[[], object], success: str = "OK") -> bool:
             try:
                 probe()
+            except GitHubAppAPIError as error:
+                reason = "сбой соединения с GitHub" if error.status_code is None else f"HTTP {error.status_code}"
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
-                print(f"{name} — ошибка. {action}", file=sys.stderr, flush=True)
-                return False
-            print(f"{name} — OK.", flush=True)
-            return True
+                reason = "проверка не прошла"
+            else:
+                print(f"{name} — {success}.", flush=True)
+                return True
+            print(f"{name} — ошибка ({reason}). {action}", file=sys.stderr, flush=True)
+            return False
 
         git_ready = check("Git", "Установи Git и добавь его в PATH.", lambda: run_command(
             "git", "--version", cwd=self.root, capture=True, timeout=15,
@@ -286,9 +286,8 @@ class Coordinator:
         )
         results = [
             git_ready, codex_ready,
-            check("GitHub API", "Проверь gh auth status и сеть. Личному аккаунту нужны право записи "
-                  "в GITHUB_REPO и доступ к Issues и настроенным статусам.",
-                  lambda: self.check_github(requested)),
+            check("GitHub CLI", "Проверь gh auth status и сеть. Личному аккаунту нужно право записи "
+                  "в GITHUB_REPO.", lambda: self.check_github(requested)),
         ]
         if git_ready:
             results.extend((
@@ -298,41 +297,42 @@ class Coordinator:
                 check("Git origin", "Сверь URL чтения и отправки с GITHUB_REPO. Проверь доступ Git "
                       "к origin и наличие ветки main.", self.check_git_remote),
                 check("Worktree", "Запусти координатор из доступного для записи клона. Проверь права "
-                      "на .venv, каталог рядом с клоном и служебные файлы Git.", self.check_worktree),
+                      "на .venv, каталог рядом с клоном и служебные файлы Git. "
+                      "Обнови refs/remotes/origin/main через git fetch origin.", self.check_worktree),
             ))
         if codex_ready:
             results.append(check(
                 "Вход в Codex CLI", "Выполни codex login для выбранного CLI и повтори проверку.",
                 lambda: run_command(self.codex, "login", "status", cwd=self.root, capture=True, timeout=15),
             ))
-        if self.reviewer:
+        results.append(check(
+            "Ревьюер", "Проверь App ID, приватный ключ, установку приложения в GITHUB_REPO, "
+            "сетевой доступ и право Pull requests: Read and write.", self.reviewer.check_ready,
+            "чтение PR подтверждено",
+        ))
+        app_ready = check(
+            "Координатор", "Проверь App ID, приватный ключ, установку приложения в GITHUB_REPO, "
+            "права Issues и Pull requests: Read and write, Contents: Read.", self.coordinator_app.check_ready,
+            "чтение Issues, PR и main подтверждено",
+        )
+        results.append(app_ready)
+        if app_ready and self.native:
+            def read_native_statuses() -> None:
+                statuses = self.issues.statuses()
+                if requested is None:
+                    self.issues.list("open", statuses)
+                else:
+                    self.issues.get(requested)
+
             results.append(check(
-                "Ревьюер", "Проверь App ID, приватный ключ, установку приложения в GITHUB_REPO, "
-                "сетевой доступ и право Pull requests: Read and write.", self.reviewer.check_ready,
+                "Нативные статусы", "Проверь доступ GitHub App Coordinator к нативным статусам "
+                "и наличие этапов Backlog, Todo, In progress, In review и Done.",
+                read_native_statuses, "чтение подтверждено",
             ))
-        elif reviewer_configured:
-            print(f"Ревьюер — ошибка. Укажи вместе {APP_ID_ENV} и {KEY_ENV}.", file=sys.stderr, flush=True)
-            results.append(False)
-        else:
-            print(f"{PILOT} Для полного цикла настрой {APP_ID_ENV} и {KEY_ENV}.", flush=True)
-        if self.coordinator_app:
-            results.append(check(
-                "Координатор", "Проверь App ID, приватный ключ, установку приложения в GITHUB_REPO, "
-                "права Issues: Read and write и Pull requests: Read and write.", self.coordinator_app.check_ready,
-            ))
-        elif coordinator_configured:
-            print(
-                f"Координатор — ошибка. Укажи вместе {COORDINATOR_APP_ID_ENV} и {COORDINATOR_KEY_ENV}.",
-                file=sys.stderr, flush=True,
-            )
-            results.append(False)
-        else:
-            print(
-                f"Координатор — ошибка. Для безопасной записи нужен GitHub App с настройками "
-                f"{COORDINATOR_APP_ID_ENV} и {COORDINATOR_KEY_ENV}.", file=sys.stderr, flush=True,
-            )
-            results.append(False)
-        return all(results)
+        if not all(results):
+            return False
+        print("Токены выданы с запрошенными правами. Операции записи подтвердит пилот на тестовой Issue.", flush=True)
+        return True
 
     def issue(self, number: int) -> Issue:
         if self.native:
@@ -1248,21 +1248,22 @@ def main() -> int:
         codex = shutil.which(args.codex) or args.codex
         app_id = (config.get(APP_ID_ENV) or "").strip()
         private_key = os.environ.get(KEY_ENV, "").strip()
-        reviewer = ReviewApp(repo, app_id, private_key) if app_id and private_key else None
         coordinator_app_id = (config.get(COORDINATOR_APP_ID_ENV) or "").strip()
         coordinator_private_key = os.environ.get(COORDINATOR_KEY_ENV, "").strip()
-        coordinator_app = (
-            CoordinatorApp(repo, coordinator_app_id, coordinator_private_key)
-            if coordinator_app_id and coordinator_private_key else None
-        )
+        for role, app_id_value, key, id_env, key_env in (
+            ("Ревьюер", app_id, private_key, APP_ID_ENV, KEY_ENV),
+            ("Координатор", coordinator_app_id, coordinator_private_key, COORDINATOR_APP_ID_ENV, COORDINATOR_KEY_ENV),
+        ):
+            if not re.fullmatch(r"[1-9][0-9]*", app_id_value) or not key:
+                raise ValueError(f"{role} — укажи числовой App ID в {id_env} и загрузи ключ процесса в {key_env}.")
+        if app_id == coordinator_app_id:
+            raise ValueError("Для Ревьюера и Координатора указано одно приложение. Настрой два разных App ID.")
+        reviewer = ReviewApp(repo, app_id, private_key)
+        coordinator_app = CoordinatorApp(repo, coordinator_app_id, coordinator_private_key)
         coordinator = Coordinator(
             ROOT, repo, codex, reviewer, mode=status_source, coordinator_app=coordinator_app,
         )
-        if not coordinator.check_readiness(
-            reviewer_configured=bool(app_id or private_key),
-            coordinator_configured=bool(coordinator_app_id or coordinator_private_key),
-            requested=args.issue,
-        ):
+        if not coordinator.check_readiness(requested=args.issue):
             return 1
         if args.check_readiness:
             return 0
@@ -1286,6 +1287,8 @@ def main() -> int:
                 if not args.watch:
                     break
                 time.sleep(interval)
+                if not coordinator.check_readiness():
+                    return 1
     except KeyboardInterrupt:
         return 130
     except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, sqlite3.Error) as error:

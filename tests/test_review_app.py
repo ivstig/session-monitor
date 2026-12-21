@@ -1,6 +1,8 @@
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
+import pytest
+
 from app import review_app
 
 
@@ -9,7 +11,8 @@ def test_readiness_uses_scoped_reviewer_token_to_read_pull_requests():
     expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
     with patch.object(review_app.jwt, "encode", return_value="app-jwt"), patch.object(
         review_app, "_request", side_effect=[
-            {"slug": "demo-reviewer"}, {"id": 88}, {"token": "reviewer-token", "expires_at": expires}, [],
+            {"slug": "demo-reviewer"}, {"id": 88},
+            {"token": "reviewer-token", "expires_at": expires, "permissions": app.permissions}, [],
         ],
     ) as request:
         app.check_ready()
@@ -21,8 +24,10 @@ def test_installation_token_is_scoped_cached_and_refreshed():
     expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
     with patch.object(review_app.jwt, "encode", return_value="app-jwt") as encode, patch.object(
         review_app, "_request", side_effect=[
-            {"slug": "demo-reviewer"}, {"id": 88}, {"token": "first", "expires_at": expires},
-            [], {"id": 88}, {"token": "second", "expires_at": expires}, {"state": "APPROVED"},
+            {"slug": "demo-reviewer"}, {"id": 88},
+            {"token": "first", "expires_at": expires, "permissions": app.permissions},
+            [], {"id": 88}, {"token": "second", "expires_at": expires, "permissions": app.permissions},
+            {"state": "APPROVED"},
         ],
     ) as request:
         assert app.login() == "demo-reviewer[bot]"
@@ -42,13 +47,14 @@ def test_installation_token_is_scoped_cached_and_refreshed():
     )
 
 
-def test_coordinator_app_requests_only_issue_and_pull_request_write_permissions():
+def test_coordinator_app_requests_readiness_permissions():
     app = review_app.CoordinatorApp("acme/demo", "456", "coordinator-key")
     expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
     with patch.object(review_app.jwt, "encode", return_value="coordinator-jwt"), patch.object(
         review_app, "_request", side_effect=[
             {"slug": "demo-coordinator"}, {"id": 88},
-            {"token": "coordinator-token", "expires_at": expires}, [], [], {"ref": "refs/heads/main"},
+            {"token": "coordinator-token", "expires_at": expires, "permissions": app.permissions},
+            [], [], {"ref": "refs/heads/main"},
             {"html_url": "https://github.com/acme/demo/pull/42"},
             {"html_url": "https://github.com/acme/demo/issues/42"},
         ],
@@ -73,6 +79,20 @@ def test_coordinator_app_requests_only_issue_and_pull_request_write_permissions(
     )
     assert created_pr["html_url"].endswith("/pull/42")
     assert created_issue["html_url"].endswith("/issues/42")
+
+
+def test_readiness_rejects_token_without_issue_write():
+    app = review_app.CoordinatorApp("acme/demo", "456", "coordinator-key")
+    expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    with patch.object(review_app.jwt, "encode", return_value="coordinator-jwt"), patch.object(
+        review_app, "_request", side_effect=[
+            {"slug": "demo-coordinator"}, {"id": 88},
+            {"token": "limited-token", "expires_at": expires, "permissions": {**app.permissions, "issues": "read"}},
+        ],
+    ) as request:
+        with pytest.raises(RuntimeError, match="запрошенные права"):
+            app.check_ready()
+    assert request.call_count == 3
 
 
 def test_coordinator_app_merges_only_the_requested_commit():

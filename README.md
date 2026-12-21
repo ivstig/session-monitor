@@ -53,13 +53,13 @@ python -m venv .venv
 
 Coordinator запускается на том же компьютере, что и Session Monitor. Для него нужны Git, авторизованный GitHub CLI и [Codex CLI](https://learn.chatgpt.com/docs/codex/cli). Команда `codex` должна быть доступна в обычном PowerShell. Если CLI находится в другом каталоге, передай его путь через `--codex`.
 
-Проверь готовность Coordinator из PowerShell.
+Подключи [оба GitHub Apps](#настройка-github-apps) и проверь готовность в том же PowerShell, из которого запускаешь Session Monitor или Coordinator.
 
 ```powershell
 ./.venv/Scripts/python.exe -m app.coordinator --check-readiness
 ```
 
-Команда проверяет Git и доступ к `origin/main`, создаёт и удаляет временный локальный worktree, выполняет `codex --version` и `codex login status`, проверяет GitHub CLI и оба GitHub Apps. Запросы к данным GitHub выполняются в режиме чтения. При сбое команда указывает, что проверить, и возвращает код 1. Coordinator выполняет ту же проверку перед обработкой очереди.
+Диагностика проверяет Git и доступ к удалённой ветке `main`, создаёт и удаляет временный worktree от `origin/main`, проверяет вход в Codex CLI и GitHub CLI. Она получает токены обеих установок и проверяет чтение нативных статусов от имени `monitor-coordinator`. При сбое команда показывает причину и действие, возвращает код 1 и оставляет очередь без изменений. Coordinator выполняет эту проверку перед обработкой задач.
 
 Для контрольного прогона подготовь отдельную Issue с проверяемым **Done when**. После готовности [изолированного запуска](https://github.com/ivstig/session-monitor/issues/4) поставь Scheduler на паузу, переведи только контрольную Issue в **Todo**, добавь `auto-merge` и передай номер Issue вместо `N`.
 
@@ -87,20 +87,18 @@ Coordinator переводит задачу в **In progress**, читает а�
 
 ## Настройка GitHub Apps
 
-1. Установи GitHub App `monitor-reviewer` с правом **Pull requests → Read and write** только в `ivstig/session-monitor`.
-2. Установи GitHub App `monitor-coordinator` только в `ivstig/session-monitor` с правами **Issues → Read and write** и **Pull requests → Read and write**. Для squash merge в установке требуется **Contents → Read and write**. Текущая версия при выпуске токена запрашивает `Contents: read`. Переход на токен с правом записи входит в [задачу #9](https://github.com/ivstig/session-monitor/issues/9).
-3. Скопируй App ID GitHub App `monitor-reviewer` в `SESSION_MONITOR_REVIEWER_APP_ID`, а App ID GitHub App `monitor-coordinator` в `SESSION_MONITOR_COORDINATOR_APP_ID` в `.env`. Для каждого приложения сгенерируй отдельный приватный ключ и храни его вне репозитория.
-4. В PowerShell, из которого запускается Coordinator, загрузи оба ключа в переменные среды процесса.
+1. Переиспользуй App ID `monitor-reviewer` и `monitor-coordinator`, если управляешь обоими приложениями и можешь ограничить их установки репозиторием `ivstig/session-monitor`. Ключ можно заменить с сохранением App ID.
+2. В **Permissions & events → Repository permissions** выдай `monitor-reviewer` право **Pull requests → Read and write**. Для `monitor-coordinator` нужны **Issues → Read and write**, **Pull requests → Read and write** и **Contents → Read**. Для squash merge требуется **Contents → Read and write**. Запрос этого права в токене входит в [#9](https://github.com/ivstig/session-monitor/issues/9). При изменении прав подтверди обновление установки, если GitHub об этом попросит.
+3. Укажи числовые App ID в `SESSION_MONITOR_REVIEWER_APP_ID` и `SESSION_MONITOR_COORDINATOR_APP_ID` в локальном `.env`. Храни ключи по отдельности вне Git, например в `%LOCALAPPDATA%/SessionMonitor/Secrets` с доступом твоей учётной записи Windows.
+4. Загрузи оба ключа в окружение текущего PowerShell. В этом же окне проверь готовность и запускай Session Monitor или Coordinator.
 
    ```powershell
    $env:SESSION_MONITOR_REVIEWER_PRIVATE_KEY = Get-Content -Raw -LiteralPath "$env:LOCALAPPDATA/SessionMonitor/Secrets/reviewer.private-key.pem"
    $env:SESSION_MONITOR_COORDINATOR_PRIVATE_KEY = Get-Content -Raw -LiteralPath "$env:LOCALAPPDATA/SessionMonitor/Secrets/coordinator.private-key.pem"
-   ./.venv/Scripts/python.exe -m app.coordinator --watch
+   ./.venv/Scripts/python.exe -m app.coordinator --check-readiness
    ```
 
-Комментарии, переходы Issue, открытие PR и auto-merge выполняет GitHub App `monitor-coordinator`. Формальное ревью публикует отдельный GitHub App `monitor-reviewer`. GitHub CLI личного аккаунта используется для чтения CI, а Git для отправки веток задач. Перед запуском Coordinator проверяет оба GitHub Apps и доступ к `main` через GitHub App `monitor-coordinator`. Для запуска очереди требуется GitHub App `monitor-coordinator`. При отсутствии GitHub App `monitor-reviewer` Coordinator может подготовить PR, после чего ревью и merge проводит Оператор.
-
-Если для любого GitHub App задан только App ID или только приватный ключ, диагностика останавливается до обработки очереди.
+GitHub CLI личного аккаунта используется для чтения CI, а Git для отправки веток задач. Перед обработкой очереди обязательны два разных App ID и оба приватных ключа. Диагностика подтверждает выдачу токенов с запрошенными правами и чтение. Возможность записи подтверждает пилот: переход Issue, создание PR от `monitor-coordinator` и ревью от `monitor-reviewer`.
 
 Reviewer ждёт успешного `CI / check` и сверяет diff с каждым пунктом **Done when**. Замечания возвращают задачу в ту же ветку и PR. После третьего раунда с замечаниями потребуется решение Оператора.
 
