@@ -804,6 +804,25 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertTrue(pilot.worktree.exists())
         self.assertFalse(pilot.merge_calls)
 
+        resolution = pilot.worktree / "resolution.txt"
+        resolution.write_text("Operator correction", encoding="utf-8")
+        git(pilot.worktree, "add", "resolution.txt")
+        git(pilot.worktree, "commit", "--no-gpg-sign", "-m", "Apply operator correction")
+        git(pilot.worktree, "push", "origin", "feat/issue-11")
+        new_head = git(pilot.worktree, "rev-parse", "HEAD")
+        pilot.review_outcome = "approved"
+        pilot.coordinator.tick(requested=11)
+        self.assertEqual(len(reviewer.submissions), 3)
+
+        pilot.labels.remove(OPERATOR_LABEL)
+        pilot.coordinator.tick(requested=11)
+
+        self.assertEqual(len(reviewer.submissions), 4)
+        self.assertEqual(reviewer.submissions[-1]["state"], "APPROVED")
+        self.assertEqual(reviewer.submissions[-1]["commit_id"], new_head)
+        self.assertEqual(pilot.development_runs, 3)
+        self.assertFalse(pilot.merge_calls)
+
     def test_restart_finishes_merge_after_done_arrives(self):
         pilot = self.pilot
         pilot.coordinator.reviewer = FakeReviewApp()
@@ -972,6 +991,45 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertIn(pilot.merged_head, git(root, "ls-remote", "origin", "refs/heads/feat/issue-11"))
         self.assertEqual(len(pilot.merge_calls), 1)
 
+    def test_cleanup_preserves_ignored_files(self):
+        pilot = self.pilot
+        pilot.coordinator.reviewer = FakeReviewApp()
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        exclude = Path(git(pilot.worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
+        with exclude.open("a", encoding="utf-8") as file:
+            file.write("\nlocal-cache/\n")
+        cache = pilot.worktree / "local-cache" / "draft.txt"
+        cache.parent.mkdir()
+        cache.write_text("local data", encoding="utf-8")
+
+        self.assertIn("игнорируемые файлы", pilot.coordinator.tick(requested=11))
+        self.assertEqual(cache.read_text(encoding="utf-8"), "local data")
+        self.assertIn(pilot.merged_head, git(pilot.coordinator.root, "ls-remote", "origin", "refs/heads/feat/issue-11"))
+
+    def test_cleanup_preserves_remote_branch_changed_at_push(self):
+        pilot = self.pilot
+        pilot.coordinator.reviewer = FakeReviewApp()
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        root = pilot.coordinator.root
+        remote = pilot.directory / "remote.git"
+        ref = "refs/heads/feat/issue-11"
+        git_command = pilot.coordinator.git
+
+        def move_remote_before_push(*args, **kwargs):
+            if "--delete" in args:
+                git(root, f"--git-dir={remote}", "update-ref", ref, pilot.squash_commit)
+            return git_command(*args, **kwargs)
+
+        with patch.object(pilot.coordinator, "git", side_effect=move_remote_before_push):
+            self.assertIn("завершение отложено", pilot.coordinator.tick(requested=11))
+        self.assertEqual(git(root, "ls-remote", "origin", ref), f"{pilot.squash_commit}\t{ref}")
+        self.assertTrue(pilot.worktree.exists())
+        self.assertTrue(git(root, "branch", "--list", "feat/issue-11"))
+
     def test_closed_issue_without_merge_preserves_worktree_and_branches(self):
         pilot = self.pilot
         pilot.status = TODO
@@ -995,13 +1053,13 @@ class NativeCoordinatorTests(unittest.TestCase):
         git_command = pilot.coordinator.git
 
         def fail_delete(*args, **kwargs):
-            if args[0] == "push":
+            if "--delete" in args:
                 raise subprocess.CalledProcessError(1, args, stderr="Remote deletion unavailable")
             return git_command(*args, **kwargs)
 
         with patch.object(pilot.coordinator, "git", side_effect=fail_delete):
             self.assertIn("Remote deletion unavailable", pilot.coordinator.tick(requested=11))
-        self.assertFalse(pilot.worktree.exists())
+        self.assertTrue(pilot.worktree.exists())
         root = pilot.coordinator.root
         self.assertTrue(git(root, "branch", "--list", "feat/issue-11"))
         self.assertTrue(git(root, "ls-remote", "origin", "refs/heads/feat/issue-11"))

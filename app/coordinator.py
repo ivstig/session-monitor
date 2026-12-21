@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -1102,8 +1103,7 @@ class Coordinator:
         submitted = next((review for review in reversed(reviews)
                           if review["commit_id"] == pull.head and review["body"].startswith(marker)), None)
         if submitted is None:
-            if rounds >= MAX_REVIEW_ROUNDS:
-                return self.review_blocked(issue, f"{pull.url} — достигнут предел раундов с замечаниями.")
+            # После снятия needs-human оператором исправленный head можно проверить снова.
             outcome, summary = self.review_codex(issue, pull)
             if self.ci_result(pull) or self.review_snapshot(issue, pull) is None:
                 return f"PR #{pull.number} или его проверки изменились. Ревью будет повторено."
@@ -1112,7 +1112,8 @@ class Coordinator:
             request_changes = outcome == "changes-requested"
             if request_changes:
                 rounds += 1
-                summary = f"Раунд {rounds} из {MAX_REVIEW_ROUNDS}.\n\n{summary}"
+                limit = f" из {MAX_REVIEW_ROUNDS}" if rounds <= MAX_REVIEW_ROUNDS else " после решения оператора"
+                summary = f"Раунд {rounds}{limit}.\n\n{summary}"
             submitted = self.reviewer.submit(
                 pull.number, pull.head, "REQUEST_CHANGES" if request_changes else "APPROVE",
                 redact(f"{marker}\n\n{summary}"),
@@ -1258,10 +1259,10 @@ class Coordinator:
     def cleanup_merged_branch(self, branch: str, worktree: Path, head: str) -> str:
         present = self.check_registered_worktree(branch, worktree)
         if present and (
-            self.git("status", "--porcelain", "--untracked-files=all", cwd=worktree, capture=True)
+            self.git("status", "--porcelain", "--untracked-files=all", "--ignored=matching", cwd=worktree, capture=True)
             or self.merge_in_progress(worktree)
         ):
-            return "В worktree есть незакоммиченные правки или незавершённое слияние."
+            return "В worktree есть незакоммиченные правки, игнорируемые файлы или незавершённое слияние."
         ref = f"refs/heads/{branch}"
         local_refs = self.git("for-each-ref", "--format=%(refname) %(objectname)", ref, capture=True)
         local = dict(line.split(" ", 1) for line in local_refs.splitlines()).get(ref)
@@ -1270,16 +1271,36 @@ class Coordinator:
         remote = self.git("ls-remote", "--refs", "origin", ref, capture=True)
         if remote and remote != f"{head}\t{ref}":
             return "Удалённая ветка изменилась после merge."
+        if remote:
+            existing_hook = self.git("rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", capture=True)
+            if Path(existing_hook).exists():
+                return "Настроен pre-push hook. Удалённая ветка сохранена для ручной очистки."
+            self.delete_remote_branch(ref, head)
         if present:
             self.git("worktree", "remove", str(worktree))
-        if remote:
-            # Lease удаляет только подтверждённый head, даже если ветка обновится после ls-remote.
-            self.git("push", f"--force-with-lease={ref}:{head}", "origin", f":{ref}")
         if local:
             if self.check_registered_worktree(branch, worktree):
                 raise RuntimeError(f"Ветка {branch} снова открыта в worktree.")
             self.git("update-ref", "--no-deref", "-d", ref, local)
         return ""
+
+    def delete_remote_branch(self, ref: str, head: str) -> None:
+        # Hook проверяет SHA в том же push. Git сверяет его на сервере перед удалением.
+        with TemporaryDirectory(dir=self.state_dir, prefix="cleanup-") as directory:
+            hook = Path(directory) / "pre-push"
+            hook.write_text(
+                '#!/bin/sh\n'
+                'if read -r action local_oid remote_ref remote_oid &&\n'
+                '   [ "$action" = "(delete)" ] &&\n'
+                f'   [ "$remote_ref" = {shlex.quote(ref)} ] &&\n'
+                f'   [ "$remote_oid" = {shlex.quote(head)} ] && ! read -r extra; then\n'
+                '    exit 0\nfi\n'
+                'printf "%s\\n" "Удалённая ветка изменилась после merge." >&2\n'
+                'exit 1\n',
+                encoding="utf-8", newline="\n",
+            )
+            hook.chmod(0o700)
+            self.git("-c", f"core.hooksPath={directory}", "push", "origin", "--delete", ref, capture=True)
 
     def report_pending_recovery(self, number: int) -> None:
         try:
