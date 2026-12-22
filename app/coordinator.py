@@ -31,7 +31,13 @@ from app.issue_status import (
 from app.issue_status import IN_PROGRESS as NATIVE_IN_PROGRESS
 from app.issue_status import TODO as NATIVE_TODO
 from app.process_secrets import GH_TOKENS, child_env, is_app_credential, redact
-from app.recovery import MERGE_CONFIRMED, MERGE_PHASES, RunCheckpoint, RunStateStore
+from app.recovery import (
+    MERGE_CONFIRMED,
+    MERGE_PHASES,
+    REVIEW_PUBLICATION_PREFIX,
+    RunCheckpoint,
+    RunStateStore,
+)
 from app.review_app import (
     APP_ID_ENV,
     COORDINATOR_APP_ID_ENV,
@@ -44,11 +50,9 @@ from app.review_app import (
 
 ROOT = Path(__file__).resolve().parents[1]
 TODO, IN_PROGRESS, REVIEW, NEEDS_HUMAN = PIPELINE_LABELS
-DONE_LABEL = "status:done"
 AUTO_MERGE = "auto-merge"
 MAX_ACTIVE = 1
 MAX_REVIEW_ROUNDS = 3
-REVIEW_PUBLICATION_PREFIX = "review-publishing:"
 MAX_CI_REPAIRS = 3
 PILOT = "Пилот до PR. Формальное ревью и merge требуют настроенного GitHub App Ревьюера."
 DONE_WHEN = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?done when[ \t]*:?(?:\*\*)?[ \t]*:?[ \t]*$", re.I | re.M)
@@ -476,12 +480,7 @@ class Coordinator:
         if worktree.resolve() != worktree:
             raise RuntimeError(f"Неожиданный путь worktree {worktree}. Проверь его перед продолжением.")
         expected = f"branch refs/heads/{branch}"
-        entries = self.git("worktree", "list", "--porcelain", "-z", capture=True)
-        for entry in entries.split("\0\0"):
-            directory, *properties = entry.split("\0")
-            if not directory.startswith("worktree "):
-                continue
-            registered_path = Path(directory.removeprefix("worktree "))
+        for registered_path, properties in self.registered_worktrees():
             if registered_path == worktree:
                 if expected not in properties or not worktree.is_dir():
                     raise RuntimeError(f"Worktree {worktree} недоступен или занят другой веткой.")
@@ -498,6 +497,13 @@ class Coordinator:
         if worktree.exists():
             raise RuntimeError(f"Для задачи уже существует путь worktree {worktree}. Проверь его перед запуском: он не зарегистрирован.")
         return False
+
+    def registered_worktrees(self):
+        entries = self.git("worktree", "list", "--porcelain", "-z", capture=True)
+        for entry in entries.split("\0\0"):
+            directory, *properties = entry.split("\0")
+            if directory.startswith("worktree "):
+                yield Path(directory.removeprefix("worktree ")), properties
 
     def published_pull(self, issue: Issue, branch: str, worktree: Path, checkpoint: RunCheckpoint) -> str | None:
         pull = self.find_pull_request(issue.number)
@@ -792,14 +798,14 @@ class Coordinator:
             raise RuntimeError(f"Для ветки feat/issue-{issue_number} нужен один открытый PR в main.")
         return pull
 
-    def find_pull_request(self, issue_number: int) -> PullRequest | None:
+    def find_pull_request(self, issue_number: int, *, state: str = "open") -> PullRequest | None:
         branch = f"feat/issue-{issue_number}"
         fields = (
             "number,url,headRefOid,baseRefOid,author,baseRefName,headRefName,"
             "isCrossRepository,isDraft,closingIssuesReferences,mergeable,mergeStateStatus"
         )
         matches = json.loads(self.gh(
-            "pr", "list", "--state", "open", "--head", branch, "--json", fields, capture=True,
+            "pr", "list", "--state", state, "--head", branch, "--json", fields, capture=True,
         ))
         if not matches:
             return None
@@ -985,7 +991,7 @@ class Coordinator:
         checkpoint = self.run_state.get(issue.number)
         if (pull is not None and checkpoint is not None
                 and checkpoint.phase not in (*MERGE_PHASES, "main-conflict")
-                and not checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX)):
+                and not checkpoint.review_publication_pending):
             self.run_state.checkpoint(issue.number, "review", pr_url=pull.url)
         return self.defer_failure(issue, self.in_review, error)
 
@@ -1110,7 +1116,6 @@ class Coordinator:
         submitted = next((review for review in reversed(reviews)
                           if review["commit_id"] == pull.head and review["body"].startswith(marker)), None)
         limit_reason = f"{pull.url} — три раунда с замечаниями. Нужно решение оператора."
-        checkpoint = self.run_state.get(issue.number)
         baseline = self.run_state.review_round_baseline(issue.number)
         review_limit = self.run_state.review_limit(issue.number)
         if review_limit is True:
@@ -1119,10 +1124,8 @@ class Coordinator:
             baseline = rounds
             review_limit = None
         rounds = max(0, rounds - baseline)
-        if checkpoint is not None and checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX):
-            expected_rounds = int(checkpoint.phase.removeprefix(REVIEW_PUBLICATION_PREFIX))
-            if rounds < expected_rounds:
-                return self.defer_review_failure(issue, pull, RuntimeError("GitHub ещё не подтвердил публикацию ревью."))
+        # При потере ответа опубликованное ревью уже учтено в rounds или submitted.
+        # Если запрос не дошёл до GitHub, проверка и публикация выполняются снова.
         if review_limit is False or rounds >= MAX_REVIEW_ROUNDS:
             return self.review_blocked(issue, limit_reason, review_limit=True)
         if submitted is None:
@@ -1231,10 +1234,27 @@ class Coordinator:
 
     def finish_merge(self, number: int) -> str | None:
         checkpoint = self.run_state.get(number)
-        if checkpoint is None or checkpoint.phase not in MERGE_PHASES:
-            return None
         branch = f"feat/issue-{number}"
         worktree = self.root.parent / f"wt-issue-{number}"
+        if checkpoint is None or checkpoint.phase not in MERGE_PHASES:
+            if not self.native or worktree == self.root or not worktree.is_dir():
+                return None
+            try:
+                closed = self.issue(number)
+                if closed.state != "CLOSED" or closed.status != DONE:
+                    return None
+                if not self.check_registered_worktree(branch, worktree):
+                    return None
+                merged = self.find_pull_request(number, state="merged")
+                if merged is None:
+                    return None
+                if not re.fullmatch(r"[0-9a-f]{40}", merged.head):
+                    raise ValueError("GitHub ещё не подтвердил SHA head.")
+                checkpoint = self.run_state.start(number, self.in_review, branch, worktree, pr_url=merged.url)
+                self.run_state.save_merge(number, merged.head)
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+                detail = getattr(error, "stderr", None) or str(error)
+                return redact(f"Issue #{number}: проверка ручного merge отложена. {detail.strip()[:500]}")
         pr = re.fullmatch(
             rf"https://github\.com/{re.escape(self.repo)}/pull/([1-9][0-9]*)", checkpoint.pr_url, re.IGNORECASE,
         )
@@ -1277,8 +1297,7 @@ class Coordinator:
                 self.run_state.save_merge(number, head, commit)
             closed = self.issue(number)
             result = f"PR #{pull_number} влит в main ({commit})."
-            done = closed.status == DONE if self.native else DONE_LABEL in closed.labels
-            if closed.state != "CLOSED" or not done:
+            if closed.state != "CLOSED" or not self.native or closed.status != DONE:
                 return f"{result} Очистка ждёт подтверждения Done для Issue #{number}."
             reason = self.cleanup_merged_branch(branch, worktree, head)
             if reason:
@@ -1366,10 +1385,22 @@ class Coordinator:
             return self.tick_requested(requested)
 
         waiting_review = ""
-        for number in self.run_state.pending_merges():
+        pending_merges = self.run_state.pending_merges()
+        merge_candidates = pending_merges.copy()
+        if self.native:
+            manual_candidates = set()
+            for path, properties in self.registered_worktrees():
+                match = re.fullmatch(r"wt-issue-([1-9][0-9]*)", path.name)
+                if (match and path != self.root and path.parent == self.root.parent
+                        and f"branch refs/heads/feat/issue-{match[1]}" in properties):
+                    manual_candidates.add(int(match[1]))
+            merge_candidates.extend(sorted(manual_candidates.difference(merge_candidates)))
+        for number in merge_candidates:
             result = self.finish_merge(number)
             if result is not None:
-                if self.run_state.get(number) is None:
+                if self.run_state.get(number) is None and (
+                    number in pending_merges or not (self.root.parent / f"wt-issue-{number}").is_dir()
+                ):
                     return result
                 waiting_review = waiting_review or result
 

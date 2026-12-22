@@ -12,6 +12,7 @@ RECOVERY_BACKOFF_SECONDS = (60, 300, 900)
 MERGE_PENDING = "merge-pending"
 MERGE_CONFIRMED = "merge-confirmed"
 MERGE_PHASES = (MERGE_PENDING, MERGE_CONFIRMED)
+REVIEW_PUBLICATION_PREFIX = "review-publishing:"
 MERGE_CONFIRMATION_TIMEOUT_SECONDS = sum(RECOVERY_BACKOFF_SECONDS[:MAX_RECOVERY_ATTEMPTS - 1])
 
 
@@ -28,6 +29,10 @@ class RunCheckpoint:
     pr_url: str
     pending_comment: str
     updated_at: float
+
+    @property
+    def review_publication_pending(self) -> bool:
+        return self.phase.startswith(REVIEW_PUBLICATION_PREFIX)
 
     @property
     def merge_confirmation_expired(self) -> bool:
