@@ -1185,6 +1185,7 @@ class Coordinator:
         self.run_state.start(
             issue.number, self.in_review, branch, self.root.parent / f"wt-issue-{issue.number}", pr_url=pull.url,
         )
+        send_merge = self.coordinator_app.prepare_merge(pull.number, pull.head)
         if self.ci_result(pull):
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
         latest_review = next((review for review in reversed(self.reviewer.reviews(pull.number))
@@ -1194,7 +1195,7 @@ class Coordinator:
                 or not (latest_review.get("body") or "").startswith(marker)):
             raise RuntimeError("Перед merge не подтверждено актуальное одобрение GitHub App.")
         self.run_state.save_merge(issue.number, pull.head)
-        # Запись нужна для восстановления при потерянном ответе, а разрешение читаем после неё.
+        # Читаем разрешение после получения токена и записи состояния на случай потери ответа.
         current = None
         try:
             current = self.review_snapshot(issue, pull)
@@ -1206,7 +1207,7 @@ class Coordinator:
         if AUTO_MERGE not in current.labels:
             return self.review_blocked(issue, f"{pull.url} — CI прошёл, Ревьюер одобрил PR. Merge ждёт оператора.")
         try:
-            merge = self.coordinator_app.merge_pull_request(pull.number, pull.head)
+            merge = send_merge()
         except GitHubAppAPIError as error:
             if error.status_code == 409:
                 self.run_state.reject_merge(issue.number)

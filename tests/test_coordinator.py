@@ -114,6 +114,9 @@ class FakeCoordinatorApp:
             self.pilot.status = IN_REVIEW
         return {"html_url": PR_URL}
 
+    def prepare_merge(self, number, head):
+        return lambda: self.merge_pull_request(number, head)
+
     def merge_pull_request(self, number, head):
         self.actors.append(("merge_pr", number, head))
         self.pilot.merge_calls.append(("app", number, head, "squash"))
@@ -1029,6 +1032,26 @@ class NativeCoordinatorTests(unittest.TestCase):
             pilot.labels.discard(coordinator.AUTO_MERGE)
 
         with patch.object(pilot.coordinator.run_state, "save_merge", side_effect=revoke_permission):
+            self.assertIn("Merge ждёт оператора", pilot.coordinator.tick(requested=11))
+
+        self.assertFalse(pilot.merge_calls)
+        self.assertEqual(pilot.status, IN_REVIEW)
+        self.assertIsNone(pilot.coordinator.run_state.merge_commits(11))
+        self.assertTrue(pilot.worktree.exists())
+
+    def test_auto_merge_stops_when_permission_is_revoked_during_token_refresh(self):
+        pilot = self.pilot
+        pilot.coordinator.reviewer = FakeReviewApp()
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        prepare_merge = pilot.coordinator_app.prepare_merge
+
+        def refresh_token(*args):
+            pilot.labels.discard(coordinator.AUTO_MERGE)
+            return prepare_merge(*args)
+
+        with patch.object(pilot.coordinator_app, "prepare_merge", side_effect=refresh_token):
             self.assertIn("Merge ждёт оператора", pilot.coordinator.tick(requested=11))
 
         self.assertFalse(pilot.merge_calls)

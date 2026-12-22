@@ -1,6 +1,8 @@
 import json
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -193,10 +195,10 @@ class CoordinatorApp(InstallationApp):
             {"title": title, "body": body, "head": head, "base": base},
         )
 
-    def merge_pull_request(self, number: int, head: str) -> dict:
-        return self.request(
-            f"/repos/{self.repo}/pulls/{number}/merge", "PUT",
-            {"sha": head, "merge_method": "squash"},
+    def prepare_merge(self, number: int, head: str) -> Callable[[], dict]:
+        return partial(
+            _request, f"/repos/{self.repo}/pulls/{number}/merge", self._installation_token(),
+            {"sha": head, "merge_method": "squash"}, "PUT",
         )
 
     def delete_branch(self, branch: str, expected_head: str) -> None:
