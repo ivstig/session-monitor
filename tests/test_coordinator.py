@@ -879,6 +879,35 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertTrue(pilot.worktree.exists())
         self.assertFalse(pilot.merge_calls)
 
+    def test_third_review_is_retried_when_request_never_reaches_github(self):
+        pilot = self.pilot
+        reviewer = FakeReviewApp()
+        pilot.coordinator.reviewer = reviewer
+        pilot.review_outcome = "changes-requested"
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        pilot.coordinator.tick(requested=11)
+        pilot.coordinator.tick(requested=11)
+
+        with patch.object(
+            reviewer, "submit",
+            side_effect=coordinator.GitHubAppAPIError(None, "Connection failed before request"),
+        ):
+            with patch.object(coordinator.time, "time", return_value=1000):
+                result = pilot.coordinator.tick(requested=11)
+            self.assertIn("сбой сохранён", result)
+
+        checkpoint = pilot.coordinator.run_state.get(11)
+        self.restart_coordinator()
+        with patch.object(coordinator.time, "time", return_value=checkpoint.retry_at):
+            result = pilot.coordinator.tick(requested=11)
+
+        self.assertIn("три раунда", result)
+        self.assertEqual(len(reviewer.submissions), 3)
+        self.assertEqual(reviewer.submissions[-1]["state"], "CHANGES_REQUESTED")
+        self.assertIn(OPERATOR_LABEL, pilot.labels)
+        self.assertFalse(pilot.merge_calls)
+
         resolution = pilot.worktree / "resolution.txt"
         resolution.write_text("Operator correction", encoding="utf-8")
         git(pilot.worktree, "add", "resolution.txt")
