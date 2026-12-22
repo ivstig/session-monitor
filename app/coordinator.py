@@ -2,7 +2,6 @@ import argparse
 import json
 import os
 import re
-import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -1107,12 +1106,12 @@ class Coordinator:
                           if review["commit_id"] == pull.head and review["body"].startswith(marker)), None)
         limit_reason = f"{pull.url} — три раунда с замечаниями. Нужно решение оператора."
         checkpoint = self.run_state.get(issue.number)
-        if (OPERATOR_LABEL not in issue.labels and rounds >= MAX_REVIEW_ROUNDS
+        baseline = self.run_state.review_round_baseline(issue.number)
+        if (OPERATOR_LABEL not in issue.labels and rounds - baseline >= MAX_REVIEW_ROUNDS
                 and not (checkpoint is not None and checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX))):
-            baseline = self.run_state.review_round_baseline(issue.number)
-            if baseline < rounds:
-                self.run_state.reset_review_rounds(issue.number, rounds)
-        rounds = max(0, rounds - self.run_state.review_round_baseline(issue.number))
+            self.run_state.reset_review_rounds(issue.number, rounds)
+            baseline = rounds
+        rounds = max(0, rounds - baseline)
         if rounds >= MAX_REVIEW_ROUNDS and submitted is None and not (
             checkpoint is not None and checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX)
         ):
@@ -1194,12 +1193,18 @@ class Coordinator:
         if (latest_review is None or latest_review["state"] != "APPROVED"
                 or not (latest_review.get("body") or "").startswith(marker)):
             raise RuntimeError("Перед merge не подтверждено актуальное одобрение GitHub App.")
-        current = self.review_snapshot(issue, pull)
+        self.run_state.save_merge(issue.number, pull.head)
+        # Запись нужна для восстановления при потерянном ответе, а разрешение читаем после неё.
+        current = None
+        try:
+            current = self.review_snapshot(issue, pull)
+        finally:
+            if current is None or AUTO_MERGE not in current.labels:
+                self.run_state.reject_merge(issue.number)
         if current is None:
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
         if AUTO_MERGE not in current.labels:
             return self.review_blocked(issue, f"{pull.url} — CI прошёл, Ревьюер одобрил PR. Merge ждёт оператора.")
-        self.run_state.save_merge(issue.number, pull.head)
         try:
             merge = self.coordinator_app.merge_pull_request(pull.number, pull.head)
         except GitHubAppAPIError as error:
@@ -1312,7 +1317,9 @@ class Coordinator:
         if remote and remote != f"{head}\t{ref}":
             return "Удалённая ветка изменилась после merge."
         if remote:
-            self.delete_remote_branch(ref, head)
+            if self.coordinator_app is None:
+                return "Для удаления удалённой ветки требуется GitHub App Координатора."
+            self.coordinator_app.delete_branch(branch, head)
         if present:
             self.git("worktree", "remove", str(worktree))
         if local:
@@ -1320,32 +1327,6 @@ class Coordinator:
                 raise RuntimeError(f"Ветка {branch} снова открыта в worktree.")
             self.git("update-ref", "--no-deref", "-d", ref, local)
         return ""
-
-    def delete_remote_branch(self, ref: str, head: str) -> None:
-        # Hook проверяет SHA в том же push. Git сверяет его на сервере перед удалением.
-        standard_hook = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", capture=True))
-        run_standard_hook = "    exit 0\n"
-        if standard_hook.is_file() and os.access(standard_hook, os.X_OK):
-            run_standard_hook = (
-                "    printf '%s %s %s %s\\n' \"$action\" \"$local_oid\" \"$remote_ref\" \"$remote_oid\" | "
-                f'{shlex.quote(standard_hook.as_posix())} "$@"\n'
-                "    exit $?\n"
-            )
-        with TemporaryDirectory(dir=self.state_dir, prefix="cleanup-") as directory:
-            hook = Path(directory) / "pre-push"
-            hook.write_text(
-                '#!/bin/sh\n'
-                'if read -r action local_oid remote_ref remote_oid &&\n'
-                '   [ "$action" = "(delete)" ] &&\n'
-                f'   [ "$remote_ref" = {shlex.quote(ref)} ] &&\n'
-                f'   [ "$remote_oid" = {shlex.quote(head)} ] && ! read -r extra; then\n'
-                f'{run_standard_hook}fi\n'
-                'printf "%s\\n" "Удалённая ветка изменилась после merge." >&2\n'
-                'exit 1\n',
-                encoding="utf-8", newline="\n",
-            )
-            hook.chmod(0o700)
-            self.git("-c", f"core.hooksPath={directory}", "push", "origin", "--delete", ref, capture=True)
 
     def report_pending_recovery(self, number: int) -> None:
         try:

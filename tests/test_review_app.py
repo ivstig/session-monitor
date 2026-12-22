@@ -107,3 +107,25 @@ def test_coordinator_app_merges_only_the_requested_commit():
         "/repos/acme/demo/pulls/42/merge", "PUT",
         {"sha": "verified-head", "merge_method": "squash"},
     )
+
+
+def test_coordinator_app_deletes_branch_only_at_expected_sha():
+    app = review_app.CoordinatorApp("acme/demo", "456", "coordinator-key")
+    with patch.object(app, "request", return_value={"node_id": "repo-node"}), patch.object(
+        app, "_installation_token", return_value="token",
+    ), patch.object(
+        review_app, "_graphql", return_value={"updateRefs": {"clientMutationId": None}},
+    ) as graphql:
+        app.delete_branch("feat/issue-42", "expected-head")
+
+    graphql.assert_called_once_with(
+        "mutation($repositoryId: ID!, $refUpdates: [RefUpdate!]!) { "
+        "updateRefs(input: {repositoryId: $repositoryId, refUpdates: $refUpdates}) { clientMutationId } }",
+        "token",
+        {"repositoryId": "repo-node", "refUpdates": [{
+            "name": "refs/heads/feat/issue-42",
+            "beforeOid": "expected-head",
+            "afterOid": "0" * 40,
+            "force": False,
+        }]},
+    )
