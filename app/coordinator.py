@@ -374,12 +374,14 @@ class Coordinator:
         else:
             self.gh("issue", "edit", str(number), "--remove-label", expected, "--add-label", target)
 
-    def block(self, number: int, stage: str, reason: str) -> None:
+    def block(self, number: int, stage: str, reason: str, *, review_limit: bool = False) -> None:
         if self.native:
             self.issues.block(number)
             reason += f"\n\nПосле решения сними лейбл `{OPERATOR_LABEL}`. Работа продолжится с сохранённого этапа."
         else:
             self.transition(number, stage, NEEDS_HUMAN)
+        if review_limit:
+            self.run_state.save_review_limit(number, confirmed=True)
         try:
             self.comment(number, reason)
         except (OSError, subprocess.SubprocessError) as error:
@@ -944,10 +946,13 @@ class Coordinator:
             raise RuntimeError("Codex не вернул содержательное заключение ревью.")
         return outcome, summary.strip()
 
-    def review_blocked(self, issue: Issue, reason: str) -> str:
+    def review_blocked(self, issue: Issue, reason: str, *, review_limit: bool = False) -> str:
+        if review_limit:
+            self.run_state.save_review_limit(issue.number, confirmed=False)
+            self.run_state.checkpoint(issue.number, "review")
         current = self.issue(issue.number)
         if self.at_stage(current, self.in_review):
-            self.block(issue.number, self.in_review, reason)
+            self.block(issue.number, self.in_review, reason, review_limit=review_limit)
         return f"Issue #{issue.number}: {reason}"
 
     def defer_failure(self, issue: Issue, stage: str, error: BaseException) -> str:
@@ -1107,23 +1112,19 @@ class Coordinator:
         limit_reason = f"{pull.url} — три раунда с замечаниями. Нужно решение оператора."
         checkpoint = self.run_state.get(issue.number)
         baseline = self.run_state.review_round_baseline(issue.number)
-        if (OPERATOR_LABEL not in issue.labels and rounds - baseline >= MAX_REVIEW_ROUNDS
-                and not (checkpoint is not None and checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX))):
+        review_limit = self.run_state.review_limit(issue.number)
+        if review_limit is True:
+            # Снимок подтверждает этап In review без блокировки оператора.
             self.run_state.reset_review_rounds(issue.number, rounds)
             baseline = rounds
+            review_limit = None
         rounds = max(0, rounds - baseline)
-        if rounds >= MAX_REVIEW_ROUNDS and submitted is None and not (
-            checkpoint is not None and checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX)
-        ):
-            return self.review_blocked(issue, limit_reason)
-        checkpoint = self.run_state.get(issue.number)
         if checkpoint is not None and checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX):
             expected_rounds = int(checkpoint.phase.removeprefix(REVIEW_PUBLICATION_PREFIX))
             if rounds < expected_rounds:
                 return self.defer_review_failure(issue, pull, RuntimeError("GitHub ещё не подтвердил публикацию ревью."))
-            result = self.review_blocked(issue, limit_reason)
-            self.run_state.checkpoint(issue.number, "review")
-            return result
+        if review_limit is False or rounds >= MAX_REVIEW_ROUNDS:
+            return self.review_blocked(issue, limit_reason, review_limit=True)
         if submitted is None:
             # После снятия needs-human оператором исправленный head можно проверить снова.
             outcome, summary = self.review_codex(issue, pull)
@@ -1159,16 +1160,12 @@ class Coordinator:
                 raise RuntimeError("GitHub не подтвердил ревью от приложения на проверенном коммите.")
             self.comment(issue.number, f"Ревью опубликовано для коммита {pull.head[:12]}: {pull.url}")
             if at_limit:
-                result = self.review_blocked(issue, limit_reason)
-                self.run_state.checkpoint(issue.number, "review")
-                return result
+                return self.review_blocked(issue, limit_reason, review_limit=True)
 
         current = self.review_snapshot(issue, pull)
         if current is None:
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
         if submitted["state"] == "CHANGES_REQUESTED":
-            if rounds >= MAX_REVIEW_ROUNDS:
-                return self.review_blocked(issue, limit_reason)
             if active >= MAX_ACTIVE:
                 raise DevelopmentSlotUnavailable(f"PR #{pull.number} ждёт свободного места для доработки.")
             self.run_state.clear(issue.number)
@@ -1186,21 +1183,22 @@ class Coordinator:
             issue.number, self.in_review, branch, self.root.parent / f"wt-issue-{issue.number}", pr_url=pull.url,
         )
         send_merge = self.coordinator_app.prepare_merge(pull.number, pull.head)
-        if self.ci_result(pull):
-            return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
-        latest_review = next((review for review in reversed(self.reviewer.reviews(pull.number))
-                              if (review.get("user") or {}).get("login", "").lower() == login
-                              and review.get("commit_id") == pull.head), None)
-        if (latest_review is None or latest_review["state"] != "APPROVED"
-                or not (latest_review.get("body") or "").startswith(marker)):
-            raise RuntimeError("Перед merge не подтверждено актуальное одобрение GitHub App.")
         self.run_state.save_merge(issue.number, pull.head)
-        # Читаем разрешение после получения токена и записи состояния на случай потери ответа.
-        current = None
+        ready_to_merge = False
         try:
+            if self.ci_result(pull):
+                return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
+            latest_review = next((review for review in reversed(self.reviewer.reviews(pull.number))
+                                  if (review.get("user") or {}).get("login", "").lower() == login
+                                  and review.get("commit_id") == pull.head), None)
+            if (latest_review is None or latest_review["state"] != "APPROVED"
+                    or not (latest_review.get("body") or "").startswith(marker)):
+                raise RuntimeError("Перед merge не подтверждено актуальное одобрение GitHub App.")
+            # Метку можно снять во время проверок CI и ревью.
             current = self.review_snapshot(issue, pull)
+            ready_to_merge = current is not None and AUTO_MERGE in current.labels
         finally:
-            if current is None or AUTO_MERGE not in current.labels:
+            if not ready_to_merge:
                 self.run_state.reject_merge(issue.number)
         if current is None:
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."

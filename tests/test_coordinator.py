@@ -789,6 +789,25 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertFalse(reviewer.submissions)
         self.assertFalse(pilot.merge_calls)
 
+    def test_three_existing_review_rounds_require_operator_action(self):
+        pilot = self.pilot
+        reviewer = FakeReviewApp()
+        pilot.coordinator.reviewer = reviewer
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        for number in range(3):
+            reviewer.submit(12, str(number) * 40, "REQUEST_CHANGES", "<!-- session-monitor-review:11:prior -->")
+
+        result = pilot.coordinator.tick(requested=11)
+
+        self.assertIn("три раунда", result)
+        self.assertIn(OPERATOR_LABEL, pilot.labels)
+        self.assertEqual(pilot.status, IN_REVIEW)
+        self.assertEqual(pilot.review_runs, 0)
+        self.assertEqual(pilot.development_runs, 1)
+        self.assertFalse(pilot.merge_calls)
+        self.assertTrue(pilot.worktree.exists())
+
     def test_third_request_changes_leaves_issue_in_review_with_operator_label(self):
         pilot = self.pilot
         reviewer = FakeReviewApp()
@@ -999,20 +1018,20 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertIsNone(pilot.coordinator.run_state.merge_commits(11))
         self.assertTrue(pilot.worktree.exists())
 
-    def test_auto_merge_stops_when_approval_is_dismissed_before_final_checks(self):
+    def test_auto_merge_stops_when_approval_is_dismissed_while_saving_merge_intent(self):
         pilot = self.pilot
         reviewer = FakeReviewApp()
         pilot.coordinator.reviewer = reviewer
         pilot.labels.add(coordinator.AUTO_MERGE)
         pilot.status = TODO
         pilot.coordinator.tick(requested=11)
-        start = pilot.coordinator.run_state.start
+        save_merge = pilot.coordinator.run_state.save_merge
 
         def dismiss_approval(*args, **kwargs):
+            save_merge(*args, **kwargs)
             reviewer.submissions[-1]["state"] = "DISMISSED"
-            return start(*args, **kwargs)
 
-        with patch.object(pilot.coordinator.run_state, "start", side_effect=dismiss_approval):
+        with patch.object(pilot.coordinator.run_state, "save_merge", side_effect=dismiss_approval):
             self.assertIn("не подтверждено актуальное одобрение", pilot.coordinator.tick(requested=11))
         self.assertFalse(pilot.merge_calls)
         self.assertEqual(pilot.status, IN_REVIEW)

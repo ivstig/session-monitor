@@ -76,6 +76,12 @@ class RunStateStore:
                 baseline INTEGER NOT NULL
             )
         """)
+        database.execute("""
+            CREATE TABLE IF NOT EXISTS coordinator_review_limits (
+                issue INTEGER PRIMARY KEY,
+                confirmed INTEGER NOT NULL
+            )
+        """)
         return database
 
     @contextmanager
@@ -150,6 +156,20 @@ class RunStateStore:
         with self._session() as database:
             database.execute(
                 "INSERT OR REPLACE INTO coordinator_review_rounds VALUES (?, ?)", (issue, baseline),
+            )
+            database.execute("DELETE FROM coordinator_review_limits WHERE issue = ?", (issue,))
+
+    def review_limit(self, issue: int) -> bool | None:
+        with self._session() as database:
+            row = database.execute(
+                "SELECT confirmed FROM coordinator_review_limits WHERE issue = ?", (issue,),
+            ).fetchone()
+        return bool(row[0]) if row else None
+
+    def save_review_limit(self, issue: int, *, confirmed: bool) -> None:
+        with self._session() as database:
+            database.execute(
+                "INSERT OR REPLACE INTO coordinator_review_limits VALUES (?, ?)", (issue, confirmed),
             )
 
     def reject_merge(self, issue: int) -> None:
