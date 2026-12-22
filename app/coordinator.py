@@ -1180,12 +1180,6 @@ class Coordinator:
             return self.review_blocked(issue, f"{pull.url} — CI прошёл, Ревьюер одобрил PR. Merge ждёт оператора.")
         if self.ci_result(pull):
             return f"PR #{pull.number} ждёт подтверждения CI перед merge."
-        latest_review = next((review for review in reversed(self.reviewer.reviews(pull.number))
-                              if (review.get("user") or {}).get("login", "").lower() == login
-                              and review.get("commit_id") == pull.head), None)
-        if (latest_review is None or latest_review["state"] != "APPROVED"
-                or not (latest_review.get("body") or "").startswith(marker)):
-            raise RuntimeError("Перед merge не подтверждено актуальное одобрение GitHub App.")
         if self.coordinator_app is None:
             raise RuntimeError("Для squash merge требуется GitHub App Координатора.")
         branch = f"feat/issue-{issue.number}"
@@ -1194,9 +1188,17 @@ class Coordinator:
         )
         if self.ci_result(pull):
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
+        latest_review = next((review for review in reversed(self.reviewer.reviews(pull.number))
+                              if (review.get("user") or {}).get("login", "").lower() == login
+                              and review.get("commit_id") == pull.head), None)
+        if (latest_review is None or latest_review["state"] != "APPROVED"
+                or not (latest_review.get("body") or "").startswith(marker)):
+            raise RuntimeError("Перед merge не подтверждено актуальное одобрение GitHub App.")
         current = self.review_snapshot(issue, pull)
         if current is None:
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
+        if AUTO_MERGE not in current.labels:
+            return self.review_blocked(issue, f"{pull.url} — CI прошёл, Ревьюер одобрил PR. Merge ждёт оператора.")
         self.run_state.save_merge(issue.number, pull.head)
         try:
             merge = self.coordinator_app.merge_pull_request(pull.number, pull.head)

@@ -962,7 +962,7 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertEqual([review["commit_id"] for review in reviewer.submissions], [old_head, new_head])
         self.assertEqual(pilot.merge_calls, [("app", 12, new_head, "squash")])
 
-    def test_auto_merge_authorization_survives_final_approval_check(self):
+    def test_auto_merge_stops_when_label_is_removed_during_final_approval_check(self):
         pilot = self.pilot
         reviewer = FakeReviewApp()
         pilot.coordinator.reviewer = reviewer
@@ -972,11 +972,38 @@ class NativeCoordinatorTests(unittest.TestCase):
         read_reviews = reviewer.reviews
 
         def remove_permission(number):
-            return read_reviews(number)
+            reviews = read_reviews(number)
+            if reviews:
+                pilot.labels.remove(coordinator.AUTO_MERGE)
+            return reviews
 
         with patch.object(reviewer, "reviews", side_effect=remove_permission):
-            pilot.coordinator.tick(requested=11)
-        self.assertEqual(len(pilot.merge_calls), 1)
+            self.assertIn("Merge ждёт оператора", pilot.coordinator.tick(requested=11))
+        self.assertNotIn(coordinator.AUTO_MERGE, pilot.labels)
+        self.assertFalse(pilot.merge_calls)
+        self.assertEqual(pilot.status, IN_REVIEW)
+        self.assertIsNone(pilot.coordinator.run_state.merge_commits(11))
+        self.assertTrue(pilot.worktree.exists())
+
+    def test_auto_merge_stops_when_approval_is_dismissed_before_final_checks(self):
+        pilot = self.pilot
+        reviewer = FakeReviewApp()
+        pilot.coordinator.reviewer = reviewer
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        start = pilot.coordinator.run_state.start
+
+        def dismiss_approval(*args, **kwargs):
+            reviewer.submissions[-1]["state"] = "DISMISSED"
+            return start(*args, **kwargs)
+
+        with patch.object(pilot.coordinator.run_state, "start", side_effect=dismiss_approval):
+            self.assertIn("не подтверждено актуальное одобрение", pilot.coordinator.tick(requested=11))
+        self.assertFalse(pilot.merge_calls)
+        self.assertEqual(pilot.status, IN_REVIEW)
+        self.assertIsNone(pilot.coordinator.run_state.merge_commits(11))
+        self.assertTrue(pilot.worktree.exists())
 
     def test_cleanup_preserves_dirty_worktree_and_unpublished_commit(self):
         pilot = self.pilot
