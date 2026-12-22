@@ -70,6 +70,12 @@ class RunStateStore:
                 squash_sha TEXT NOT NULL DEFAULT ''
             )
         """)
+        database.execute("""
+            CREATE TABLE IF NOT EXISTS coordinator_review_rounds (
+                issue INTEGER PRIMARY KEY,
+                baseline INTEGER NOT NULL
+            )
+        """)
         return database
 
     @contextmanager
@@ -132,6 +138,19 @@ class RunStateStore:
             return database.execute(
                 "SELECT head, squash_sha FROM coordinator_merges WHERE issue = ?", (issue,),
             ).fetchone()
+
+    def review_round_baseline(self, issue: int) -> int:
+        with self._session() as database:
+            row = database.execute(
+                "SELECT baseline FROM coordinator_review_rounds WHERE issue = ?", (issue,),
+            ).fetchone()
+        return row[0] if row else 0
+
+    def reset_review_rounds(self, issue: int, baseline: int) -> None:
+        with self._session() as database:
+            database.execute(
+                "INSERT OR REPLACE INTO coordinator_review_rounds VALUES (?, ?)", (issue, baseline),
+            )
 
     def reject_merge(self, issue: int) -> None:
         with self._session() as database:

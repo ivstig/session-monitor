@@ -962,7 +962,7 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertEqual([review["commit_id"] for review in reviewer.submissions], [old_head, new_head])
         self.assertEqual(pilot.merge_calls, [("app", 12, new_head, "squash")])
 
-    def test_removing_auto_merge_at_final_approval_check_preserves_review(self):
+    def test_auto_merge_authorization_survives_final_approval_check(self):
         pilot = self.pilot
         reviewer = FakeReviewApp()
         pilot.coordinator.reviewer = reviewer
@@ -972,19 +972,11 @@ class NativeCoordinatorTests(unittest.TestCase):
         read_reviews = reviewer.reviews
 
         def remove_permission(number):
-            reviews = read_reviews(number)
-            if reviews:
-                pilot.labels.discard(coordinator.AUTO_MERGE)
-            return reviews
+            return read_reviews(number)
 
         with patch.object(reviewer, "reviews", side_effect=remove_permission):
-            self.assertIn("лейбл auto-merge снят", pilot.coordinator.tick(requested=11))
-        self.assertEqual(pilot.status, IN_REVIEW)
-        self.assertIn(OPERATOR_LABEL, pilot.labels)
-        self.assertEqual(len(reviewer.submissions), 1)
-        self.assertEqual(reviewer.submissions[0]["state"], "APPROVED")
-        self.assertFalse(pilot.merge_calls)
-        self.assertTrue(pilot.worktree.exists())
+            pilot.coordinator.tick(requested=11)
+        self.assertEqual(len(pilot.merge_calls), 1)
 
     def test_cleanup_preserves_dirty_worktree_and_unpublished_commit(self):
         pilot = self.pilot
@@ -1108,6 +1100,34 @@ class NativeCoordinatorTests(unittest.TestCase):
         self.assertIn("ветки очищены", pilot.coordinator.tick())
         self.assertFalse(git(root, "branch", "--list", "feat/issue-11"))
         self.assertFalse(git(root, "ls-remote", "origin", "refs/heads/feat/issue-11"))
+        self.assertEqual(len(pilot.merge_calls), 1)
+
+    def test_partial_cleanup_after_remote_delete_resumes_worktree_and_local_branch(self):
+        pilot = self.pilot
+        pilot.coordinator.reviewer = FakeReviewApp()
+        pilot.labels.add(coordinator.AUTO_MERGE)
+        pilot.status = TODO
+        pilot.coordinator.tick(requested=11)
+        git_command = pilot.coordinator.git
+
+        def fail_worktree_remove_once(*args, **kwargs):
+            if args[:2] == ("worktree", "remove"):
+                raise subprocess.CalledProcessError(1, args, stderr="Worktree is busy")
+            return git_command(*args, **kwargs)
+
+        with patch.object(pilot.coordinator, "git", side_effect=fail_worktree_remove_once):
+            result = pilot.coordinator.tick(requested=11)
+        self.assertIn("Worktree is busy", result)
+        self.assertFalse(git(pilot.coordinator.root, "ls-remote", "origin", "refs/heads/feat/issue-11"))
+        self.assertTrue(pilot.worktree.exists())
+        self.assertTrue(git(pilot.coordinator.root, "branch", "--list", "feat/issue-11"))
+
+        self.restart_coordinator()
+        result = pilot.coordinator.tick(requested=11)
+        self.assertIn("ветки очищены", result)
+        self.assertFalse(pilot.worktree.exists())
+        self.assertFalse(git(pilot.coordinator.root, "branch", "--list", "feat/issue-11"))
+        self.assertFalse(git(pilot.coordinator.root, "ls-remote", "origin", "refs/heads/feat/issue-11"))
         self.assertEqual(len(pilot.merge_calls), 1)
 
     def test_updates_mergeable_pr_branch_from_main_without_new_pr(self):

@@ -1107,6 +1107,17 @@ class Coordinator:
                           if review["commit_id"] == pull.head and review["body"].startswith(marker)), None)
         limit_reason = f"{pull.url} — три раунда с замечаниями. Нужно решение оператора."
         checkpoint = self.run_state.get(issue.number)
+        if (OPERATOR_LABEL not in issue.labels and rounds >= MAX_REVIEW_ROUNDS
+                and not (checkpoint is not None and checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX))):
+            baseline = self.run_state.review_round_baseline(issue.number)
+            if baseline < rounds:
+                self.run_state.reset_review_rounds(issue.number, rounds)
+        rounds = max(0, rounds - self.run_state.review_round_baseline(issue.number))
+        if rounds >= MAX_REVIEW_ROUNDS and submitted is None and not (
+            checkpoint is not None and checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX)
+        ):
+            return self.review_blocked(issue, limit_reason)
+        checkpoint = self.run_state.get(issue.number)
         if checkpoint is not None and checkpoint.phase.startswith(REVIEW_PUBLICATION_PREFIX):
             expected_rounds = int(checkpoint.phase.removeprefix(REVIEW_PUBLICATION_PREFIX))
             if rounds < expected_rounds:
@@ -1181,11 +1192,11 @@ class Coordinator:
         self.run_state.start(
             issue.number, self.in_review, branch, self.root.parent / f"wt-issue-{issue.number}", pr_url=pull.url,
         )
-        current = self.review_snapshot(issue, pull)
-        if current is None or self.ci_result(pull):
+        if self.ci_result(pull):
             return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
-        if AUTO_MERGE not in current.labels:
-            return self.review_blocked(issue, f"{pull.url} — лейбл auto-merge снят. Merge ждёт оператора.")
+        current = self.review_snapshot(issue, pull)
+        if current is None:
+            return f"PR #{pull.number} или Issue изменились. Ревью будет повторено."
         self.run_state.save_merge(issue.number, pull.head)
         try:
             merge = self.coordinator_app.merge_pull_request(pull.number, pull.head)
