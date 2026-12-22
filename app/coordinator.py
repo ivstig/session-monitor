@@ -1107,12 +1107,21 @@ class Coordinator:
         digest = sha256(json.dumps([issue.title, issue.body, pull.base]).encode()).hexdigest()
         prefix = f"<!-- session-monitor-review:{issue.number}:"
         marker = f"{prefix}{digest} -->"
+        changes_marker = "<!-- session-monitor-request-changes -->"
         reviews = [
             review for review in self.reviewer.reviews(pull.number)
             if (review.get("user") or {}).get("login", "").lower() == login
             and (review.get("body") or "").startswith(prefix)
         ]
-        rounds = sum(review["state"] == "CHANGES_REQUESTED" for review in reviews)
+        # Признак в тексте восстанавливает раунд, если ответ на публикацию потерялся, а ревью уже снято.
+        rounds = self.run_state.record_review_rounds(issue.number, [
+            review["id"] for review in reviews
+            if review["state"] == "CHANGES_REQUESTED"
+            or (
+                review["state"] == "DISMISSED"
+                and review["body"].partition("\n")[2].startswith(f"{changes_marker}\n")
+            )
+        ])
         submitted = next((review for review in reversed(reviews)
                           if review["commit_id"] == pull.head and review["body"].startswith(marker)), None)
         limit_reason = f"{pull.url} — три раунда с замечаниями. Нужно решение оператора."
@@ -1148,9 +1157,10 @@ class Coordinator:
                 )
                 self.run_state.checkpoint(issue.number, f"{REVIEW_PUBLICATION_PREFIX}{rounds}")
             try:
+                body_marker = f"{marker}\n{changes_marker}" if request_changes else marker
                 submitted = self.reviewer.submit(
                     pull.number, pull.head, "REQUEST_CHANGES" if request_changes else "APPROVE",
-                    redact(f"{marker}\n\n{summary}"),
+                    redact(f"{body_marker}\n\n{summary}"),
                 )
             except GitHubAppAPIError as error:
                 if at_limit and error.status_code is not None and 400 <= error.status_code < 500 and error.status_code != 408:
@@ -1161,6 +1171,8 @@ class Coordinator:
                 submitted.get("state"), submitted.get("commit_id")
             ) != (expected, pull.head):
                 raise RuntimeError("GitHub не подтвердил ревью от приложения на проверенном коммите.")
+            if request_changes:
+                self.run_state.record_review_rounds(issue.number, [submitted["id"]])
             self.comment(issue.number, f"Ревью опубликовано для коммита {pull.head[:12]}: {pull.url}")
             if at_limit:
                 return self.review_blocked(issue, limit_reason, review_limit=True)
@@ -1172,7 +1184,8 @@ class Coordinator:
             if active >= MAX_ACTIVE:
                 raise DevelopmentSlotUnavailable(f"PR #{pull.number} ждёт свободного места для доработки.")
             self.run_state.clear(issue.number)
-            return self.process(current, pull, submitted["body"].removeprefix(marker).strip())
+            feedback = submitted["body"].removeprefix(marker).removeprefix(f"\n{changes_marker}").strip()
+            return self.process(current, pull, feedback)
         if submitted["state"] != "APPROVED":
             raise RuntimeError("Одобрение GitHub App отозвано или не подтверждено.")
         if AUTO_MERGE not in current.labels:
@@ -1232,19 +1245,18 @@ class Coordinator:
         self.run_state.save_merge(issue.number, pull.head, squash_sha)
         return self.finish_merge(issue.number)
 
-    def finish_merge(self, number: int) -> str | None:
+    def finish_merge(self, number: int, *, issue: Issue | None = None) -> str | None:
         checkpoint = self.run_state.get(number)
         branch = f"feat/issue-{number}"
         worktree = self.root.parent / f"wt-issue-{number}"
         if checkpoint is None or checkpoint.phase not in MERGE_PHASES:
-            if not self.native or worktree == self.root or not worktree.is_dir():
+            if not self.native or worktree == self.root:
                 return None
             try:
-                closed = self.issue(number)
+                closed = issue if issue is not None else self.issue(number)
                 if closed.state != "CLOSED" or closed.status != DONE:
                     return None
-                if not self.check_registered_worktree(branch, worktree):
-                    return None
+                self.check_registered_worktree(branch, worktree)
                 merged = self.find_pull_request(number, state="merged")
                 if merged is None:
                     return None
@@ -1353,10 +1365,14 @@ class Coordinator:
             print(redact(f"Issue #{number}: не удалось отправить отчёт о сбое. {error}"), file=sys.stderr)
 
     def tick_requested(self, number: int) -> str:
-        finalizing = self.finish_merge(number)
+        checkpoint = self.run_state.get(number)
+        pending_merge = checkpoint is not None and checkpoint.phase in MERGE_PHASES
+        issue = None if pending_merge else self.issue(number)
+        finalizing = self.finish_merge(number, issue=issue)
         if finalizing is not None:
             return finalizing
-        issue = self.issue(number)
+        if issue is None:
+            issue = self.issue(number)
         operator_label = OPERATOR_LABEL if self.native else NEEDS_HUMAN
         if operator_label in issue.labels:
             return f"Issue #{number}: ждёт решения оператора ({operator_label})."

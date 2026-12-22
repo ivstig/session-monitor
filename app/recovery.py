@@ -82,6 +82,13 @@ class RunStateStore:
             )
         """)
         database.execute("""
+            CREATE TABLE IF NOT EXISTS coordinator_published_review_rounds (
+                issue INTEGER NOT NULL,
+                review_id INTEGER NOT NULL,
+                PRIMARY KEY (issue, review_id)
+            )
+        """)
+        database.execute("""
             CREATE TABLE IF NOT EXISTS coordinator_review_limits (
                 issue INTEGER PRIMARY KEY,
                 confirmed INTEGER NOT NULL
@@ -149,6 +156,16 @@ class RunStateStore:
             return database.execute(
                 "SELECT head, squash_sha FROM coordinator_merges WHERE issue = ?", (issue,),
             ).fetchone()
+
+    def record_review_rounds(self, issue: int, review_ids: list[int]) -> int:
+        with self._session() as database:
+            database.executemany(
+                "INSERT OR IGNORE INTO coordinator_published_review_rounds VALUES (?, ?)",
+                ((issue, review_id) for review_id in review_ids),
+            )
+            return database.execute(
+                "SELECT COUNT(*) FROM coordinator_published_review_rounds WHERE issue = ?", (issue,),
+            ).fetchone()[0]
 
     def review_round_baseline(self, issue: int) -> int:
         with self._session() as database:
