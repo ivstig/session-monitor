@@ -83,6 +83,9 @@ class FakeCoordinatorApp:
             if self.pilot.api_error_route:
                 raise RuntimeError("HTTP 503")
             return [{"body": comment} for comment in self.pilot.comments]
+        if route == "repos/acme/demo/issues/11/labels" and method == "POST":
+            self.pilot.labels.update((body or {}).get("labels", []))
+            return [{"name": label} for label in self.pilot.labels]
         if route.startswith("repos/acme/demo/issues?"):
             visible = "state=all" in route or not self.pilot.closed
             return [*self.pilot.more_issues, *([self.pilot.issue_data()] if visible else [])]
@@ -958,10 +961,10 @@ class NativeCoordinatorTests(unittest.TestCase):
             self.assertTrue(pilot.closed)
             self.assertTrue(pilot.worktree.exists())
 
-            pilot.labels.add("status:done")
             pilot.closed = False
             self.assertIn("ждёт подтверждения Done", pilot.coordinator.tick())
             self.assertTrue(pilot.worktree.exists())
+            pilot.labels.add("status:done")
             pilot.closed = True
             self.assertIn("ветки очищены", pilot.coordinator.tick())
             self.assertFalse(pilot.worktree.exists())
