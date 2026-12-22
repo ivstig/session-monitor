@@ -88,7 +88,7 @@ Coordinator переводит задачу в **In progress**, читает а�
 ## Настройка GitHub Apps
 
 1. Переиспользуй App ID `monitor-reviewer` и `monitor-coordinator`, если управляешь обоими приложениями и можешь ограничить их установки репозиторием `ivstig/session-monitor`. Ключ можно заменить с сохранением App ID.
-2. В **Permissions & events → Repository permissions** выдай `monitor-reviewer` право **Pull requests → Read and write**. Для `monitor-coordinator` нужны **Issues → Read and write**, **Pull requests → Read and write** и **Contents → Read**. Для squash merge требуется **Contents → Read and write**. Запрос этого права в токене входит в [#9](https://github.com/ivstig/session-monitor/issues/9). При изменении прав подтверди обновление установки, если GitHub об этом попросит.
+2. В **Permissions & events → Repository permissions** выдай `monitor-reviewer` право **Pull requests → Read and write**. Для `monitor-coordinator` нужны **Issues → Read and write**, **Pull requests → Read and write** и **Contents → Read and write**. При изменении прав подтверди обновление установки, если GitHub об этом попросит.
 3. Укажи числовые App ID в `SESSION_MONITOR_REVIEWER_APP_ID` и `SESSION_MONITOR_COORDINATOR_APP_ID` в локальном `.env`. Храни ключи по отдельности вне Git, например в `%LOCALAPPDATA%/SessionMonitor/Secrets` с доступом твоей учётной записи Windows.
 4. Загрузи оба ключа в окружение текущего PowerShell. В этом же окне проверь готовность и запускай Session Monitor или Coordinator.
 

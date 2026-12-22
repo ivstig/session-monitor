@@ -1,6 +1,8 @@
 import json
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -55,6 +57,29 @@ def _request(path: str, token: str, body: dict | None = None, method: str | None
         raise GitHubAppAPIError(error.code, f"\u0047\u0069\u0074\u0048\u0075\u0062\u0020\u0041\u0070\u0070\u0020\u0041\u0050\u0049\u0020\u0432\u0435\u0440\u043d\u0443\u043b\u0020\u0048\u0054\u0054\u0050 {error.code}.{detail} ({path}).") from None
     except URLError as error:
         raise GitHubAppAPIError(None, f"\u0047\u0069\u0074\u0048\u0075\u0062\u0020\u0041\u0070\u0070\u0020\u0041\u0050\u0049\u0020\u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u0435\u043d\u003a {error.reason}") from None
+
+
+def _graphql(query: str, token: str, variables: dict):
+    request = Request(
+        "https://api.github.com/graphql",
+        data=json.dumps({"query": query, "variables": variables}).encode(),
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2026-03-10",
+        },
+    )
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=20) as response:
+            payload = json.load(response)
+    except HTTPError as error:
+        raise GitHubAppAPIError(error.code, f"GitHub GraphQL вернул HTTP {error.code}.") from None
+    except URLError as error:
+        raise GitHubAppAPIError(None, f"GitHub GraphQL недоступен: {error.reason}") from None
+    if not isinstance(payload, dict) or payload.get("errors"):
+        raise GitHubAppAPIError(422, "GitHub GraphQL отклонил удаление ветки.")
+    return payload.get("data")
 
 
 class InstallationApp:
@@ -143,7 +168,7 @@ class CoordinatorApp(InstallationApp):
     def __init__(self, repo: str, app_id: str, private_key: str):
         super().__init__(
             repo, app_id, private_key,
-            {"contents": "read", "issues": "write", "pull_requests": "write"}, "Координатора",
+            {"contents": "write", "issues": "write", "pull_requests": "write"}, "Координатора",
         )
 
     def check_ready(self) -> None:
@@ -170,11 +195,30 @@ class CoordinatorApp(InstallationApp):
             {"title": title, "body": body, "head": head, "base": base},
         )
 
-    def merge_pull_request(self, number: int, head: str) -> dict:
-        return self.request(
-            f"/repos/{self.repo}/pulls/{number}/merge", "PUT",
-            {"sha": head, "merge_method": "squash"},
+    def prepare_merge(self, number: int, head: str) -> Callable[[], dict]:
+        return partial(
+            _request, f"/repos/{self.repo}/pulls/{number}/merge", self._installation_token(),
+            {"sha": head, "merge_method": "squash"}, "PUT",
         )
+
+    def delete_branch(self, branch: str, expected_head: str) -> None:
+        repository = self.request(f"/repos/{self.repo}")
+        repository_id = repository.get("node_id") if isinstance(repository, dict) else None
+        if not isinstance(repository_id, str):
+            raise RuntimeError("GitHub не вернул идентификатор репозитория.")
+        data = _graphql(
+            "mutation($repositoryId: ID!, $refUpdates: [RefUpdate!]!) { "
+            "updateRefs(input: {repositoryId: $repositoryId, refUpdates: $refUpdates}) { clientMutationId } }",
+            self._installation_token(),
+            {"repositoryId": repository_id, "refUpdates": [{
+                "name": f"refs/heads/{branch}",
+                "beforeOid": expected_head,
+                "afterOid": "0" * 40,
+                "force": False,
+            }]},
+        )
+        if not isinstance(data, dict) or not isinstance(data.get("updateRefs"), dict):
+            raise RuntimeError("GitHub не подтвердил удаление удалённой ветки.")
 
     def create_issue(self, title: str, body: str) -> dict:
         return self.request(

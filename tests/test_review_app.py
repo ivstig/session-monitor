@@ -69,7 +69,7 @@ def test_coordinator_app_requests_readiness_permissions():
         "/app/installations/88/access_tokens", "coordinator-jwt",
         {
             "repositories": ["demo"],
-            "permissions": {"contents": "read", "issues": "write", "pull_requests": "write"},
+            "permissions": {"contents": "write", "issues": "write", "pull_requests": "write"},
         },
     )
     assert request.call_args_list[6].args == (
@@ -98,12 +98,40 @@ def test_readiness_rejects_token_without_issue_write():
 def test_coordinator_app_merges_only_the_requested_commit():
     app = review_app.CoordinatorApp("acme/demo", "456", "coordinator-key")
     with patch.object(
-        app, "request", return_value={"merged": True, "sha": "verified-head"},
+        app, "_installation_token", return_value="token",
+    ) as token, patch.object(
+        review_app, "_request", return_value={"merged": True, "sha": "squash-commit"},
     ) as request:
-        result = app.merge_pull_request(42, "verified-head")
+        send_merge = app.prepare_merge(42, "verified-head")
+        token.assert_called_once_with()
+        request.assert_not_called()
+        result = send_merge()
+        token.assert_called_once_with()
 
-    assert result == {"merged": True, "sha": "verified-head"}
+    assert result == {"merged": True, "sha": "squash-commit"}
     request.assert_called_once_with(
-        "/repos/acme/demo/pulls/42/merge", "PUT",
-        {"sha": "verified-head", "merge_method": "squash"},
+        "/repos/acme/demo/pulls/42/merge", "token",
+        {"sha": "verified-head", "merge_method": "squash"}, "PUT",
+    )
+
+
+def test_coordinator_app_deletes_branch_only_at_expected_sha():
+    app = review_app.CoordinatorApp("acme/demo", "456", "coordinator-key")
+    with patch.object(app, "request", return_value={"node_id": "repo-node"}), patch.object(
+        app, "_installation_token", return_value="token",
+    ), patch.object(
+        review_app, "_graphql", return_value={"updateRefs": {"clientMutationId": None}},
+    ) as graphql:
+        app.delete_branch("feat/issue-42", "expected-head")
+
+    graphql.assert_called_once_with(
+        "mutation($repositoryId: ID!, $refUpdates: [RefUpdate!]!) { "
+        "updateRefs(input: {repositoryId: $repositoryId, refUpdates: $refUpdates}) { clientMutationId } }",
+        "token",
+        {"repositoryId": "repo-node", "refUpdates": [{
+            "name": "refs/heads/feat/issue-42",
+            "beforeOid": "expected-head",
+            "afterOid": "0" * 40,
+            "force": False,
+        }]},
     )
